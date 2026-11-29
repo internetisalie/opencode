@@ -2,10 +2,11 @@
 
 The `fork server` workflow runs for pull requests targeting `internetisalie-v2`, pushes to that branch, and tags matching `v2.*-internetisalie.*`. Manual runs validate and build but do not publish.
 
-The Linux job checks the server packages and builds the `linux-x64-baseline-musl`
-target with `--skip-web-ui` and `--skip-ripgrep`. OpenChamber supplies the UI and
-the Alpine image supplies `rg`. The image uses the same binary as the smoke
-check, listens on port 4096, and starts `opencode serve`.
+The Linux job checks the server packages and builds `linux-x64-baseline`, the
+same GNU target used by the Linux x64 desktop, with `--skip-web-ui` and
+`--skip-ripgrep`. OpenChamber supplies the UI. The `debian:trixie-slim` image
+provides glibc, Bash, Git, and ripgrep (`rg`). The published image uses the same
+binary as the smoke check, listens on port 4096, and starts `opencode serve`.
 
 Only successful pushes to the fork publish `ghcr.io/internetisalie/opencode-stable`:
 
@@ -18,6 +19,6 @@ attaches `opencode-linux-x64-baseline` and `SHA256SUMS`.
 
 All tags can be moved, including commit and release tags. Pin `ghcr.io/internetisalie/opencode-stable@sha256:<digest>` to select the exact published image.
 
-Pull requests and manual runs do not receive package write permission. The image is currently `linux/amd64` only. To support ARM workers, add a separate `linux-arm64-musl` binary build and a multi-platform Docker image after validating that target.
+Pull requests and manual runs do not receive package write permission. The image is currently `linux/amd64` only. To support ARM workers, add a separate `linux-arm64` binary build and a multi-platform Docker image after validating that target.
 
 The fork bypasses upstream's broad Windows test matrix and issue-compliance automation. `fork server` is the Linux server gate for this branch; upstream's `check` workflow does not target `internetisalie-v2`.
