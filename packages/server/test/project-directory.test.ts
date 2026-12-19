@@ -33,6 +33,9 @@ it.live(
         const owner = await api.session.create({ location: { directory: checkout } })
         const before = await api.session.create({ location: { directory: workspace } })
         expect(before.projectID).not.toBe(owner.projectID)
+        const readProject = async (directory: string) => (await api.location.get({ location: { directory } })).project.id
+        expect(await readProject(workspace)).toBe(before.projectID)
+        const nestedProject = await readProject(nested)
 
         const list = await api.project.directoryCreate({
           projectID: owner.projectID,
@@ -44,6 +47,8 @@ it.live(
           directory: workspace,
           strategy: "loom",
         })
+        expect(await readProject(workspace)).toBe(owner.projectID)
+        expect(await readProject(nested)).toBe(nestedProject)
         expect((await api.session.create({ location: { directory: workspace } })).projectID).toBe(owner.projectID)
         expect((await api.session.create({ location: { directory: nested } })).projectID).not.toBe(owner.projectID)
         await api.project.directoryCreate({ projectID: owner.projectID, directory: other })
@@ -60,6 +65,7 @@ it.live(
         })
 
         await api.project.directoryRemove({ projectID: owner.projectID, directory: workspace })
+        expect(await readProject(workspace)).toBe(before.projectID)
         expect((await api.session.create({ location: { directory: workspace } })).projectID).toBe(before.projectID)
       })
     }),

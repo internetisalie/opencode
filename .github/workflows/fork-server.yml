@@ -85,7 +85,7 @@ jobs:
           bun run script/test.ts test/location.test.ts
           bun run script/test.ts test/session-execution.test.ts
           bun run script/test.ts test/session-runner.test.ts
-          bun run script/test.ts test/session-step.test.ts test/subagent-idle-e2e.test.ts test/mcp/app.test.ts
+          bun run script/test.ts test/session-step.test.ts test/session-decline-restart.test.ts test/subagent-idle-e2e.test.ts test/mcp/app.test.ts
 
       - name: Test database migration and V2 plugin integration
         working-directory: packages/core

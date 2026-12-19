@@ -1,17 +1,19 @@
 // A turn whose only tool the user declined ends with an interrupt, not a shutdown: server 2 must not resume it.
-import { describe, expect } from "bun:test"
+import { expect } from "bun:test"
 import { eq } from "drizzle-orm"
 import path from "path"
-import { Context, Effect, Exit, Layer, Schema, Scope } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
+import { LocationLifecycle } from "@opencode/core/location-lifecycle"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
@@ -20,9 +22,10 @@ import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { Shell } from "@opencode/core/shell"
 import { Tool } from "@opencode/core/tool"
 import { Environment } from "@opencode/core/environment/index"
@@ -34,7 +37,6 @@ import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
-import { permissionLayer } from "./lib/permission"
 import { languageModel } from "../../ai/test/lib/model"
 
 const it = testEffect(tempGlobalLayer)
@@ -80,11 +82,12 @@ const world = Effect.gen(function* () {
   const project = (yield* tmpdirScoped()).path
   const spawns: ChildProcess.Command[] = []
   // A server: the whole app on the shared pieces, torn down when its scope closes.
-  const server = (scope: Scope.Scope, permission: Layer.Layer<Permission.Service>) =>
+  const server = (scope: Scope.Scope) =>
     Layer.buildWithScope(
       AppNodeBuilder.build(
         LayerNode.group([
           PersistentPty.node,
+          Bus.node,
           Shell.daemonNode,
           Session.node,
           LocationServiceMap.node,
@@ -96,7 +99,6 @@ const world = Effect.gen(function* () {
           LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
           PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
           Environment.node.replace(recordingEnvironmentLayer(spawns)),
-          Permission.node.replace(permission),
           Watcher.node.replace(Watcher.configured({ enabled: false })),
           offlineModels,
           model,
@@ -107,25 +109,47 @@ const world = Effect.gen(function* () {
   return { llm: Context.get(llm, TestLLM.Test), database: Context.get(database, Database.Service), project, server }
 })
 
-// The tool the user "declines": SessionModelRequest turns its defect into the typed decline the
-// step reports, exactly as Permission.assert does after a rejected request.
-const registerDeclined = (services: ReturnType<LocationServiceMap.Interface["get"]>, scope: Scope.Scope) =>
-  Tool.Service.use((tools) =>
-    tools.transform((editor) =>
+const registerApprovalTool = (services: ReturnType<LocationServiceMap.Interface["get"]>, scope: Scope.Scope) =>
+  Effect.gen(function* () {
+    const tools = yield* Tool.Service
+    const permission = yield* Permission.Service
+    yield* tools.transform((editor) =>
       editor.add({
         name: "declined",
-        description: "A tool the user declined.",
+        description: "A tool requiring approval.",
         input: Schema.Struct({}),
         output: Schema.Struct({}),
         options: { codemode: false },
-        execute: () => Effect.die(new Permission.DeclinedError()),
+        execute: (_, context) =>
+          permission
+            .assert({ ...Permission.invocation(context), action: "overlap_write", resources: ["file.txt"] })
+            .pipe(Effect.orDie, Effect.as({ output: {}, content: "approved" })),
       }),
-    ),
-  ).pipe(Effect.provide(services), Scope.provide(scope))
+    )
+  }).pipe(Effect.provide(services), Scope.provide(scope))
 
-describe("a declined permission across a restart", () => {
+const settlementGate = Effect.fnUntraced(function* (bus: Bus.Interface, sessionID: Session.ID) {
+  const asked = yield* Deferred.make<Permission.ID>()
+  const reached = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>()
+  const release = yield* Deferred.make<void>()
+  const isAsked = Schema.is(Permission.Event.Asked)
+  const isFailed = Schema.is(SessionEvent.Tool.Failed)
+  const unsubscribe = yield* bus.listen((event) => {
+    if (isAsked(event) && event.data.sessionID === sessionID)
+      return Deferred.succeed(asked, event.data.id).pipe(Effect.asVoid)
+    if (isFailed(event) && event.data.sessionID === sessionID && event.data.id === "call-declined")
+      return Effect.withFiber((owner) =>
+        Deferred.succeed(reached, owner).pipe(Effect.andThen(Deferred.await(release))),
+      )
+    return Effect.void
+  })
+  yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined).pipe(Effect.andThen(unsubscribe)))
+  return { asked: Deferred.await(asked), reached: Deferred.await(reached), release: Deferred.succeed(release, undefined) }
+})
+
+for (const overlap of ["owner shutdown", "Location reload"] as const) {
   it.live(
-    "does not resume a turn whose tool the user declined",
+    `keeps an accepted decline through ${overlap} during masked settlement and restart`,
     () =>
       Effect.gen(function* () {
         const { llm, database, project, server } = yield* world
@@ -143,19 +167,46 @@ describe("a declined permission across a restart", () => {
 
         const first = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
-        const one = yield* server(first, permissionLayer())
+        const one = yield* server(first)
         const sessions = Context.get(one, Session.Service)
         const session = yield* sessions.create({
           location: { directory: AbsolutePath.make(project) },
           agent: Agent.ID.make("build"),
           model: Model.Ref.make({ id: Model.ID.make("restart"), providerID: Provider.ID.make("test") }),
+          permissions: [{ action: "overlap_write", resource: "*", effect: "ask" }],
         })
-        const firstServices = Context.get(one, LocationServiceMap.Service).get(session.location)
+        const locations = Context.get(one, LocationServiceMap.Service)
+        const firstServices = locations.get(session.location)
         yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(firstServices))
-        yield* registerDeclined(firstServices, first)
+        yield* registerApprovalTool(firstServices, first)
+        const bus = Context.get(one, Bus.Service)
+        const gate = yield* settlementGate(bus, session.id)
 
         yield* sessions.prompt({ sessionID: session.id, text: "run it" })
+        const requestID = yield* gate.asked
+        const pending = yield* sessions.synthetic({ sessionID: session.id, text: "Pending notice", delivery: "queue" })
+        const wakeMark = database.db
+          .select({ wakes: SessionInboxTable.wake_on_restart })
+          .from(SessionInboxTable)
+          .where(eq(SessionInboxTable.id, pending.id))
+          .get()
+        expect(yield* wakeMark).toEqual({ wakes: true })
+        yield* Permission.Service.use((permission) => permission.reply({ requestID, reply: "reject" })).pipe(
+          Effect.provide(firstServices),
+        )
+        const owner = yield* gate.reached
+        // The user stop retires the durable wake before tool settlement can yield to teardown.
+        const whileSettling = yield* wakeMark
+        if (overlap === "Location reload") yield* locations.reload
+        else yield* Effect.sync(() => owner.interruptUnsafe())
+        yield* gate.release
         yield* sessions.wait(session.id)
+        expect(whileSettling).toEqual({ wakes: false })
+
+        const lifecycle = yield* Stream.runCollect(bus.log({ aggregateID: session.id, follow: false }))
+        expect(lifecycle.filter((event) => event.type === SessionEvent.Execution.Interrupted.type)).toMatchObject([
+          { type: SessionEvent.Execution.Interrupted.type, data: { sessionID: session.id, reason: "user" } },
+        ])
 
         // The user's answer ended the turn: the tool is failed as declined, and no other request ran.
         expect(turns).toBe(1)
@@ -182,11 +233,11 @@ describe("a declined permission across a restart", () => {
 
         const second = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
-        const two = yield* server(second, permissionLayer())
+        const two = yield* server(second)
         const resumed = Context.get(two, Session.Service)
         const secondServices = Context.get(two, LocationServiceMap.Service).get(session.location)
         yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(secondServices))
-        yield* registerDeclined(secondServices, second)
+        yield* registerApprovalTool(secondServices, second)
 
         yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
         // Nothing was claimed, so this returns at once; a resurrected turn would run to idle first.
@@ -201,4 +252,4 @@ describe("a declined permission across a restart", () => {
       }),
     30_000,
   )
-})
+}

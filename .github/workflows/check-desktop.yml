@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   guardrails:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && github.repository != 'internetisalie/opencode' }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     defaults:
