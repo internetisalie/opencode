@@ -1,0 +1,29 @@
+dispatch:
+  base: loom/loom-base
+
+profile:
+  project: { name: loom, repository: loom/loom, subPath: "" }
+  seats: [implementer, implementer-strong, reader, reviewer]
+  repository:
+    description: >-
+      internetisalie's fork of opencode, the agent server, rebased onto each upstream release
+      and carrying loom's changes on internetisalie-v2.
+    contractPath:
+      - contracts/default.md
+      - contracts/typescript/base.md
+  registers:
+    backlog: { repository: loom, subPath: docs/backlog/delivery }
+  stack:
+    language: typescript
+    technologies: []
+    build: { cmd: bun install --frozen-lockfile && bun run typecheck }
+    test:
+      unit: { cmd: "bun run --cwd packages/core test && bun run --cwd packages/server test && bun run --cwd packages/cli test" }
+    debug: { cmd: none }
+    lint: { cmd: bun run lint }
+
+  agents:
+    opencode:
+      implementer:        { model: openai/gpt-6.2-sol, mode: subagent, reasoningEffort: high }
+      implementer-strong: { model: openai/gpt-6.2-sol, mode: subagent, reasoningEffort: xhigh }
+      reviewer:           { model: openai/gpt-6.2-sol, mode: subagent }
