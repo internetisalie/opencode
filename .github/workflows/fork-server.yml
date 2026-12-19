@@ -38,7 +38,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          install-flags: --os=linux --cpu=x64 --libc="*"
+          install-flags: --os=linux --cpu=x64 --libc=*
 
       - name: Install CLI port-owner tools
         run: |
