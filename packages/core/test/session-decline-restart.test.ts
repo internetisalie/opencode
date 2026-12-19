@@ -206,8 +206,11 @@ for (const overlap of ["owner shutdown", "Location reload"] as const) {
         const owner = yield* gate.reached
         // The user stop retires the durable wake before tool settlement can yield to teardown.
         const whileSettling = yield* wakeMark
-        if (overlap === "Location reload") yield* locations.reload
-        else yield* Effect.sync(() => owner.interruptUnsafe())
+        if (overlap === "Location reload") {
+          const lifecycle = yield* LocationLifecycle.Service.pipe(Effect.provide(firstServices))
+          yield* locations.reload
+          expect(lifecycle.isClosed()).toBe(true)
+        } else yield* Effect.sync(() => owner.interruptUnsafe())
         yield* gate.release
         yield* sessions.wait(session.id)
         expect(gate.interruptions).toEqual(["user"])
