@@ -38,7 +38,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          install-flags: --os="*" --cpu="*" --libc="*"
+          install-flags: --os=linux --cpu=x64 --libc="*"
 
       - name: Install CLI port-owner tools
         run: |
@@ -85,6 +85,7 @@ jobs:
           bun run script/test.ts test/location.test.ts
           bun run script/test.ts test/session-execution.test.ts
           bun run script/test.ts test/session-runner.test.ts
+          bun run script/test.ts test/session-step.test.ts test/subagent-idle-e2e.test.ts test/mcp/app.test.ts
 
       - name: Test database migration and V2 plugin integration
         working-directory: packages/core
@@ -93,6 +94,8 @@ jobs:
           test -s "$SIMPLE_MEMORY_PLUGIN_PATH"
           bun run script/test.ts test/database-migration.test.ts test/plugin/http.test.ts
           bun run script/test.ts test/plugin/pty-integration.test.ts test/plugin/simple-memory-integration.test.ts
+          bun run script/test.ts test/plugin/shell-env.test.ts
+          bun run script/test.ts test/tool-shell.test.ts -t 'a shell call reads the session'
 
       - name: Test global roots
         working-directory: packages/util
@@ -212,7 +215,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/opencode-host"
           install dist-host/cli-linux-x64-baseline/bin/opencode "$RUNNER_TEMP/opencode-host/opencode-linux-x64-baseline"
           cd "$RUNNER_TEMP/opencode-host"
-          test "$(./opencode-linux-x64-baseline --version)" = "$OPENCODE_VERSION"
+          test "$(NO_COLOR=1 ./opencode-linux-x64-baseline --version)" = "opencode v$OPENCODE_VERSION"
           sha256sum opencode-linux-x64-baseline > SHA256SUMS
 
       - name: Save the tested host assets for the release job

@@ -708,7 +708,11 @@ const failTools = (
               }),
             ),
         },
-        retry: () => Effect.sync(() => ({ retry: ++retries > 0 })),
+        retry: () =>
+          Effect.sync(() => {
+            retries++
+            return { retry: false as const }
+          }),
         recoverContinuation: true,
         recoverOverflow: Effect.succeed(false),
         recoverSignature: Effect.succeed(false),

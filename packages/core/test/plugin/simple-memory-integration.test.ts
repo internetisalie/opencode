@@ -1,15 +1,14 @@
 import { expect, test } from "bun:test"
 import { pathToFileURL } from "node:url"
-import { Duration, Effect, Layer, LayerMap } from "effect"
+import { Effect } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
-import { Watcher } from "@opencode/core/filesystem/watcher"
-import { Instance } from "@opencode/core/instance"
 import { Location } from "@opencode/core/location"
-import { LocationServiceMap } from "@opencode/core/location-services"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginPromise } from "@opencode/core/plugin/promise"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
@@ -27,34 +26,12 @@ const source = process.env.SIMPLE_MEMORY_PLUGIN_PATH
 if (!source) {
   test.skip("Simple Memory tool integration (set SIMPLE_MEMORY_PLUGIN_PATH)", () => {})
 } else {
-  const instances = Layer.effect(
-    LocationServiceMap.Service,
-    Effect.gen(function* () {
-      const watcher = yield* Watcher.Test
-      const map = yield* LayerMap.make(
-        (ref: Location.Ref) => Instance.layer(ref, { discovery: false, replacements: bindings }),
-        {
-          idleTimeToLive: Duration.infinity,
-        },
-      )
-      const bindings: LayerNode.Replacements = [
-        Global.node.replace(tempGlobalLayer),
-        offlineModels,
-        Watcher.node.replace(Layer.succeed(Watcher.Service, watcher)),
-        LocationServiceMap.node.replace(Layer.succeed(LocationServiceMap.Service, map)),
-        Instance.node.replace(
-          Layer.succeed(Instance.Service, { provide: (session) => Effect.provide(map.get(session.location)) }),
-        ),
-      ]
-      return map
-    }),
-  ).pipe(Layer.provide(Watcher.testLayer))
   const it = testEffect(
     AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SdkPlugins.node, LocationServiceMap.node]), [
       Global.node.replace(tempGlobalLayer),
       offlineModels,
-      LocationServiceMap.node.replace(instances),
-    ]).pipe(Layer.provideMerge(Watcher.testLayer)),
+      Config.node.replace(Config.configured({ project: false, global: false })),
+    ]),
   )
   it.live("registers the Simple Memory tool catalog on a disposable v2 Location", () =>
     Effect.gen(function* () {
