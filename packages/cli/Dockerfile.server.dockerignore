@@ -1,5 +1,5 @@
 *
 !dist/
-!dist/cli-linux-x64-baseline-musl/
-!dist/cli-linux-x64-baseline-musl/bin/
-!dist/cli-linux-x64-baseline-musl/bin/opencode
+!dist/cli-linux-x64-baseline/
+!dist/cli-linux-x64-baseline/bin/
+!dist/cli-linux-x64-baseline/bin/opencode
