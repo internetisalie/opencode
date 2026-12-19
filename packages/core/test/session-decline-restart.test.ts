@@ -2,7 +2,7 @@
 import { expect } from "bun:test"
 import { eq } from "drizzle-orm"
 import path from "path"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -132,8 +132,10 @@ const settlementGate = Effect.fnUntraced(function* (bus: Bus.Interface, sessionI
   const asked = yield* Deferred.make<Permission.ID>()
   const reached = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>()
   const release = yield* Deferred.make<void>()
+  const interruptions: string[] = []
   const isAsked = Schema.is(Permission.Event.Asked)
   const isFailed = Schema.is(SessionEvent.Tool.Failed)
+  const isInterrupted = Schema.is(SessionEvent.Execution.Interrupted)
   const unsubscribe = yield* bus.listen((event) => {
     if (isAsked(event) && event.data.sessionID === sessionID)
       return Deferred.succeed(asked, event.data.id).pipe(Effect.asVoid)
@@ -141,10 +143,17 @@ const settlementGate = Effect.fnUntraced(function* (bus: Bus.Interface, sessionI
       return Effect.withFiber((owner) =>
         Deferred.succeed(reached, owner).pipe(Effect.andThen(Deferred.await(release))),
       )
+    if (isInterrupted(event) && event.data.sessionID === sessionID)
+      return Effect.sync(() => interruptions.push(event.data.reason)).pipe(Effect.asVoid)
     return Effect.void
   })
   yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined).pipe(Effect.andThen(unsubscribe)))
-  return { asked: Deferred.await(asked), reached: Deferred.await(reached), release: Deferred.succeed(release, undefined) }
+  return {
+    asked: Deferred.await(asked),
+    reached: Deferred.await(reached),
+    release: Deferred.succeed(release, undefined),
+    interruptions,
+  }
 })
 
 for (const overlap of ["owner shutdown", "Location reload"] as const) {
@@ -201,12 +210,7 @@ for (const overlap of ["owner shutdown", "Location reload"] as const) {
         else yield* Effect.sync(() => owner.interruptUnsafe())
         yield* gate.release
         yield* sessions.wait(session.id)
-        expect(whileSettling).toEqual({ wakes: false })
-
-        const lifecycle = yield* Stream.runCollect(bus.log({ aggregateID: session.id, follow: false }))
-        expect(lifecycle.filter((event) => event.type === SessionEvent.Execution.Interrupted.type)).toMatchObject([
-          { type: SessionEvent.Execution.Interrupted.type, data: { sessionID: session.id, reason: "user" } },
-        ])
+        expect(gate.interruptions).toEqual(["user"])
 
         // The user's answer ended the turn: the tool is failed as declined, and no other request ran.
         expect(turns).toBe(1)
@@ -249,6 +253,7 @@ for (const overlap of ["owner shutdown", "Location reload"] as const) {
         expect(yield* resumed.context(session.id)).not.toContainEqual(
           expect.objectContaining({ type: "synthetic", metadata: { notice: "restart" } }),
         )
+        expect(whileSettling).toEqual({ wakes: false })
       }),
     30_000,
   )
