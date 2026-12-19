@@ -7214,7 +7214,7 @@ describe("SessionRunnerLLM", () => {
     expect(eventTypes).not.toContain("session.retry.scheduled.1")
   })
 
-  scenario("does not retry a content-filter finish when a tool call was declined", function* (s) {
+  scenario("does not consult retry policy for a declined tool call followed by a content-filter finish", function* (s) {
     const registry = yield* Tool.Service
     yield* transformTools(
       registry,
@@ -7248,13 +7248,7 @@ describe("SessionRunnerLLM", () => {
     const exit = yield* s.runPrompt("Declined before content-filter").pipe(Effect.exit)
 
     expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
-    expect(retries).toEqual([
-      expect.objectContaining({
-        sessionID,
-        decision: { retry: false },
-        error: { type: "provider.content-filter", message: "Provider blocked the response" },
-      }),
-    ])
+    expect(retries).toEqual([])
     expect(s.requests).toHaveLength(1)
     const eventTypes = yield* recordedEventTypes(sessionID)
     expect(eventTypes).toContain("session.step.failed.1")
