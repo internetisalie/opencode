@@ -128,7 +128,9 @@ it.live("authenticates before activating location plugins and forwards HTTP requ
     )
     const plugins = yield* Plugin.Service.use((service) => service.list()).pipe(
       Effect.provide(
-        Context.get(context, LocationServiceMap.Service).get(Location.Ref.make({ directory: AbsolutePath.make(location.path) })),
+        Context.get(context, LocationServiceMap.Service).get(
+          Location.Ref.make({ directory: AbsolutePath.make(location.path) }),
+        ),
       ),
     )
     expect(response.status, JSON.stringify(plugins.find((plugin) => plugin.id === "test-http"))).toBe(201)

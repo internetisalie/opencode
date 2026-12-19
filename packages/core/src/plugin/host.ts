@@ -156,7 +156,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   )
 
   // Keep the instance graph's inferred types independent of Session handles.
-  const baseContext: Omit<Plugin.Context, "event" | "storage"> = {
+  const baseContext: Omit<Plugin.Context, "event" | "http" | "storage"> = {
     app,
     location: locationInfo(),
     options: {},
@@ -513,9 +513,6 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
     plugin: {
       list: () => response(plugin.list()),
     },
-    http: {
-      register: (handler) => http.register(pluginID, handler),
-    },
     reference: {
       list: () => response(reference.list()),
       reload: reference.reload,
@@ -709,6 +706,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   }
   return (pluginID: string): Plugin.Context => ({
     ...baseContext,
+    http: { register: (handler) => http.register(pluginID, handler) },
     event: {
       // The bus only delivers the requested types, which TypeScript cannot follow through the generic signature.
       subscribe: ((input?: { readonly types?: ReadonlyArray<string> }) => {
