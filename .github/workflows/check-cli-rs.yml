@@ -33,7 +33,8 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ${{ github.repository == 'internetisalie/opencode' && 'ubuntu-24.04' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    if: github.repository != 'internetisalie/opencode'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     defaults:
       run:
