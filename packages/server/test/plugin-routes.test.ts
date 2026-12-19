@@ -1,9 +1,13 @@
 import { expect } from "bun:test"
+import { Location } from "@opencode/core/location"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Plugin } from "@opencode/core/plugin"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { PluginPromise } from "@opencode/core/plugin/promise"
+import { AbsolutePath } from "@opencode/schema/schema"
 import { define } from "@opencode/plugin/effect/plugin"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { Effect, Layer } from "effect"
+import { Context, Effect, Layer } from "effect"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "../src/fetch"
@@ -80,7 +84,7 @@ it.live("authenticates before activating location plugins and forwards HTTP requ
       ],
     })
     const overrides: LayerNode.Replacements = [SdkPlugins.node.replace(Layer.succeed(SdkPlugins.Service, store))]
-    const handler = yield* ServerFetch.make(
+    const { handler, context } = yield* ServerFetch.makeWithContext(
       { ...options, config: { ...options.config, directory: location.path }, password: "secret" },
       { overrides },
     )
@@ -122,7 +126,14 @@ it.live("authenticates before activating location plugins and forwards HTTP requ
         }),
       ),
     )
-    expect(response.status).toBe(201)
+    const plugins = yield* Plugin.Service.use((service) => service.list()).pipe(
+      Effect.provide(
+        Context.get(context, LocationServiceMap.Service).get(
+          Location.Ref.make({ directory: AbsolutePath.make(location.path) }),
+        ),
+      ),
+    )
+    expect(response.status, JSON.stringify(plugins.find((plugin) => plugin.id === "test-http"))).toBe(201)
     expect(response.headers.get("x-plugin-response")).toBe("preserved")
     expect(yield* Effect.promise(() => response.json())).toEqual({
       directory: location.path,

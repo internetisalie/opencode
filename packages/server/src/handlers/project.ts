@@ -2,7 +2,7 @@ import { Project } from "@opencode/core/project"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { InvalidRequestError, ProjectNotFoundError } from "@opencode/protocol/errors"
 import { FSUtil } from "@opencode/util/fs-util"
-import { Effect, RcMap } from "effect"
+import { Effect } from "effect"
 import { HttpApiBuilder } from "effect/http-api"
 import { isAbsolute } from "node:path"
 import { Api } from "../api.js"
@@ -14,7 +14,7 @@ export const ProjectHandler = HttpApiBuilder.group(Api, "server.project", (handl
     const locations = yield* LocationServiceMap.Service
     const invalidateDirectory = Effect.fn("ProjectHttpApi.invalidateDirectory")(function* (directory: string) {
       const canonical = yield* fs.resolve(directory)
-      const refs = Array.from(yield* RcMap.keys(locations.rcMap))
+      const refs = yield* locations.keys
       const matching = yield* Effect.filter(refs, (ref) =>
         fs.resolve(ref.directory).pipe(Effect.map((value) => value === canonical)),
       )
