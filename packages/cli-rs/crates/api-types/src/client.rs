@@ -1292,6 +1292,33 @@ pub fn project_update(input: &ProjectUpdateInput) -> Call<ProjectUpdateOutput> {
     call
 }
 
+/// `GET /api/project/:projectID/directories` (`directories`)
+pub fn project_directories(input: &ProjectDirectoriesInput) -> Call<ProjectDirectoriesOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Json, 200, &[400, 401, 404]);
+    call.path = format!("/api/project/{}/directories", call.param(&input.project_id));
+    call
+}
+
+/// `POST /api/project/:projectID/directories` (`directoryCreate`)
+pub fn project_directory_create(input: &ProjectDirectoryCreateInput) -> Call<ProjectDirectoryCreateOutput> {
+    let mut call = Call::new("POST", String::new(), Reply::Json, 200, &[400, 401, 404]);
+    call.path = format!("/api/project/{}/directories", call.param(&input.project_id));
+    call.object();
+    call.field("directory", &input.directory);
+    if let Some(value) = &input.strategy {
+        call.field("strategy", value);
+    }
+    call
+}
+
+/// `DELETE /api/project/:projectID/directories` (`directoryRemove`)
+pub fn project_directory_remove(input: &ProjectDirectoryRemoveInput) -> Call<ProjectDirectoryRemoveOutput> {
+    let mut call = Call::new("DELETE", String::new(), Reply::Json, 200, &[400, 401, 404]);
+    call.path = format!("/api/project/{}/directories", call.param(&input.project_id));
+    call.query("directory", &input.directory);
+    call
+}
+
 /// `GET /api/form` (`list`)
 pub fn form_list(input: &FormListInput) -> Call<FormListOutput> {
     let mut call = Call::new("GET", "/api/form".to_owned(), Reply::Json, 200, &[400, 401, 404]);
@@ -3267,6 +3294,24 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 name: field(input, "name")?,
                 icon: field(input, "icon")?,
                 commands: field(input, "commands")?,
+            })
+            .cast())
+        })()),
+        "project.directories" => Some((|| {
+            Ok(project_directories(&ProjectDirectoriesInput { project_id: field(input, "projectID")? }).cast())
+        })()),
+        "project.directoryCreate" => Some((|| {
+            Ok(project_directory_create(&ProjectDirectoryCreateInput {
+                project_id: field(input, "projectID")?,
+                directory: field(input, "directory")?,
+                strategy: field(input, "strategy")?,
+            })
+            .cast())
+        })()),
+        "project.directoryRemove" => Some((|| {
+            Ok(project_directory_remove(&ProjectDirectoryRemoveInput {
+                project_id: field(input, "projectID")?,
+                directory: field(input, "directory")?,
             })
             .cast())
         })()),

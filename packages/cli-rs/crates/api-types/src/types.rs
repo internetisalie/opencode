@@ -8357,6 +8357,46 @@ pub struct ProjectUpdateInput {
 /// Output of `Client::project_update`.
 pub type ProjectUpdateOutput = Project;
 
+/// Input of `Client::project_directories`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProjectDirectoriesInput {
+    pub project_id: ProjectID,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProjectDirectory {
+    pub directory: AbsolutePath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+}
+
+/// `Project.Directories`
+pub type ProjectDirectories = Vec<ProjectDirectory>;
+
+/// Output of `Client::project_directories`.
+pub type ProjectDirectoriesOutput = ProjectDirectories;
+
+/// Input of `Client::project_directory_create`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProjectDirectoryCreateInput {
+    pub project_id: ProjectID,
+    pub directory: AbsolutePath,
+    pub strategy: Option<String>,
+}
+
+/// Output of `Client::project_directory_create`.
+pub type ProjectDirectoryCreateOutput = ProjectDirectories;
+
+/// Input of `Client::project_directory_remove`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProjectDirectoryRemoveInput {
+    pub project_id: ProjectID,
+    pub directory: AbsolutePath,
+}
+
+/// Output of `Client::project_directory_remove`.
+pub type ProjectDirectoryRemoveOutput = ProjectDirectories;
+
 /// Input of `Client::form_list`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FormListInput {

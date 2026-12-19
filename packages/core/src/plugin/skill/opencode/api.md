@@ -87,6 +87,9 @@ Call any endpoint below from Code Mode with `fetch("opencode:///api/...")`. Each
 
 - GET /api/project: List projects
 - PATCH /api/project/{projectID}: Update project
+- GET /api/project/{projectID}/directories: List project directories
+- POST /api/project/{projectID}/directories: Associate a directory with a project
+- DELETE /api/project/{projectID}/directories: Remove a directory association
 
 ## api/provider.md
 

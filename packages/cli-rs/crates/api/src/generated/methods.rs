@@ -125,6 +125,9 @@ impl Client {
     endpoint!(" `DELETE /api/credential/:credentialID` (`remove`)", credential_remove, credential_remove_call, empty, (), input: CredentialRemoveInput);
     endpoint!(" `GET /api/project` (`list`)", project_list, project_list_call, json, ProjectListOutput, input: ProjectListInput);
     endpoint!(" `PATCH /api/project/:projectID` (`update`)", project_update, project_update_call, json, ProjectUpdateOutput, input: ProjectUpdateInput);
+    endpoint!(" `GET /api/project/:projectID/directories` (`directories`)", project_directories, project_directories_call, json, ProjectDirectoriesOutput, input: ProjectDirectoriesInput);
+    endpoint!(" `POST /api/project/:projectID/directories` (`directoryCreate`)", project_directory_create, project_directory_create_call, json, ProjectDirectoryCreateOutput, input: ProjectDirectoryCreateInput);
+    endpoint!(" `DELETE /api/project/:projectID/directories` (`directoryRemove`)", project_directory_remove, project_directory_remove_call, json, ProjectDirectoryRemoveOutput, input: ProjectDirectoryRemoveInput);
     endpoint!(" `GET /api/form` (`list`)", form_list, form_list_call, json, FormListOutput, input: FormListInput);
     endpoint!(" `GET /api/permission/request` (`request.list`)", permission_request_list, permission_request_list_call, json, PermissionRequestListOutput, input: PermissionRequestListInput);
     endpoint!(" `GET /api/permission/saved` (`saved.list`)", permission_saved_list, permission_saved_list_call, data, PermissionSavedListOutput, input: PermissionSavedListInput);

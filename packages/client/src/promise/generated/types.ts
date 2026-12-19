@@ -547,6 +547,8 @@ export type ConfigShellOption = { path: string; name: string; acceptable: boolea
 
 export type LocationPublicRef = { directory: AbsolutePath }
 
+export type ProjectDirectory = { directory: AbsolutePath; strategy?: string }
+
 export type FileSystemWrite = { path: AbsolutePath }
 
 export type ReferenceLocalSource = { type: "local"; path: AbsolutePath }
@@ -1401,6 +1403,8 @@ export type V2EventServerConnected = {
   type: "server.connected"
   data: { stream?: string | undefined }
 }
+
+export type ProjectDirectories = Array<ProjectDirectory>
 
 export type ReferenceSource = ReferenceLocalSource | ReferenceGitSource
 
@@ -5103,6 +5107,22 @@ export type ProjectUpdateInput = {
 }
 
 export type ProjectUpdateOutput = Project
+
+export type ProjectDirectoriesInput = { readonly projectID: string }
+
+export type ProjectDirectoriesOutput = ProjectDirectories
+
+export type ProjectDirectoryCreateInput = {
+  readonly projectID: string
+  readonly directory: string
+  readonly strategy?: string | undefined
+}
+
+export type ProjectDirectoryCreateOutput = ProjectDirectories
+
+export type ProjectDirectoryRemoveInput = { readonly projectID: string; readonly directory: string }
+
+export type ProjectDirectoryRemoveOutput = ProjectDirectories
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

@@ -66,9 +66,8 @@ if (!source) {
       yield* Effect.gen(function* () {
         const plugins = yield* Plugin.Service
         yield* plugins.awaitActivation
-        expect((yield* plugins.list()).find((item) => item.id === "opencode-simple-memory")?.state.status).toBe(
-          "active",
-        )
+        const state = (yield* plugins.list()).find((item) => item.id === "opencode-simple-memory")?.state
+        expect(state?.status, state?.status === "failed" ? state.error : JSON.stringify(state)).toBe("active")
         const names = (yield* (yield* Tool.Service).list()).map((item) => item.name)
         expect(names).toContain("memory_write")
         expect(names).toContain("memory_read")

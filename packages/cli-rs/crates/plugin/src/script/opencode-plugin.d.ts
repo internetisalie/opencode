@@ -3031,6 +3031,13 @@ declare module "opencode:plugin" {
     start?: string
   }
 
+  export type ProjectDirectories = ProjectDirectory[]
+
+  export type ProjectDirectory = {
+    directory: AbsolutePath
+    strategy?: string
+  }
+
   export type ProjectID = string
 
   export type ProjectIcon = {
@@ -5816,6 +5823,18 @@ declare module "opencode:plugin" {
       }) => Promise<void>
     }
     project: {
+      directories: (input: {
+        projectID: string
+      }) => Promise<ProjectDirectories>
+      directoryCreate: (input: {
+        projectID: string
+        directory: AbsolutePath
+        strategy?: string
+      }) => Promise<ProjectDirectories>
+      directoryRemove: (input: {
+        projectID: string
+        directory: string
+      }) => Promise<ProjectDirectories>
       list: (input?: {
         archived?: boolean
       }) => Promise<Project[]>
