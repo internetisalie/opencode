@@ -171,7 +171,7 @@ jobs:
           mkdir -p "$suite"/{d,c,f,s,r,t,h,o}
           trap cleanup EXIT
           test -x "$native"
-          test "$(sha256sum "$native")" = "3a781ac5ff8bc189d229149f73a9555c82d4bc8a27c7642240859411cc5f0049  $native"
+          test "$(sha256sum "$native")" = "601fc891dd061e8737b2c1f23904db2f3648d8b245b5b5d01b19f6a158f0fd73  $native"
           cd "$GITHUB_WORKSPACE/packages/server"
           timeout --signal=TERM --kill-after=5s 180s bun test test/persistent-pty.test.ts test/passive-pty-observation.test.ts
 
@@ -184,7 +184,7 @@ jobs:
             export OPENCODE_VERSION="$(node -p "require('./package.json').version")-internetisalie.${GITHUB_SHA:0:12}"
           fi
           export OPENCODE_CHANNEL=internetisalie-v2
-          OPENCODE_TARGET=linux-x64-baseline-musl bun run script/build.ts --skip-install --skip-web-ui
+          OPENCODE_TARGET=linux-x64-baseline-musl bun run script/build.ts --skip-install --skip-web-ui --skip-ripgrep
 
       - name: Smoke test the server image
         run: |
@@ -199,6 +199,30 @@ jobs:
           path: packages/cli/dist/cli-linux-x64-baseline-musl
           if-no-files-found: error
           retention-days: 1
+
+      - name: Build the Linux host release asset
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        working-directory: packages/cli
+        env:
+          OPENCODE_CHANNEL: internetisalie-v2
+          OPENCODE_TARGET: linux-x64-baseline
+        run: |
+          export OPENCODE_VERSION="${GITHUB_REF_NAME#v}"
+          bun run script/build.ts --skip-install --skip-web-ui --outdir=dist-host
+          mkdir -p "$RUNNER_TEMP/opencode-host"
+          install dist-host/cli-linux-x64-baseline/bin/opencode "$RUNNER_TEMP/opencode-host/opencode-linux-x64-baseline"
+          cd "$RUNNER_TEMP/opencode-host"
+          test "$(./opencode-linux-x64-baseline --version)" = "$OPENCODE_VERSION"
+          sha256sum opencode-linux-x64-baseline > SHA256SUMS
+
+      - name: Save the tested host assets for the release job
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opencode-fork-host-linux-amd64
+          path: ${{ runner.temp }}/opencode-host/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Export system-test candidate
         if: github.event_name == 'workflow_dispatch'
@@ -308,3 +332,28 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/internetisalie/opencode
             org.opencontainers.image.revision=${{ github.sha }}
+
+  publish-release:
+    if: github.repository == 'internetisalie/opencode' && github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [linux-server, publish-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Restore the tested host assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: opencode-fork-host-linux-amd64
+          path: ${{ runner.temp }}/opencode-host/
+
+      - name: Publish the fork release
+        working-directory: ${{ runner.temp }}/opencode-host
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Server image: ghcr.io/internetisalie/opencode-stable:$GITHUB_REF_NAME" \
+            opencode-linux-x64-baseline SHA256SUMS
