@@ -1,10 +1,112 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
-import { Effect } from "effect"
-import { tmpdir } from "../../core/test/fixture/tmpdir"
+import { SdkPlugins } from "@opencode/core/plugin/sdk"
+import { define } from "@opencode/plugin/effect/plugin"
+import { Clock, Context, Deferred, Duration, Effect, Fiber } from "effect"
+import { HttpEffect, HttpRouter } from "effect/http"
+import { tmpdir, tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { serveRoutes } from "./fixture/routes"
+
+const defaultOptions = {
+  database: { path: ":memory:" },
+  models: { fetch: false, snapshot: false },
+  fs: { filewatcher: false },
+} as const
+
+function defaultURL(directory: string): URL {
+  const url = new URL("/api/model/default", "http://opencode.local")
+  url.searchParams.set("location[directory]", directory)
+  return url
+}
+
+for (const state of ["settles", "stalls"] as const) {
+  it.live(`reads the default on the first request when location activation ${state}`, () =>
+    Effect.gen(function* () {
+      const location = yield* tmpdirScoped()
+      const release = yield* Deferred.make<void>()
+      const waiting = yield* Deferred.make<void>()
+      const deadline = yield* Deferred.make<void>()
+      const server = yield* serveRoutes({
+        ...defaultOptions,
+        config: {
+          directory: location.path,
+          project: false,
+          content: JSON.stringify({
+            model: "custom/chat",
+            providers: {
+              custom: {
+                package: "@opencode/ai/providers/openai-compatible/responses",
+                settings: { apiKey: "fixture" },
+                models: { chat: {} },
+              },
+            },
+          }),
+        },
+      })
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      yield* Context.get(server.context, SdkPlugins.Service).register(
+        define({ id: "gated-activation", effect: () => Deferred.await(release) }),
+      )
+      const live = yield* Clock.Clock
+      // Hold plugin activation until the request starts its deadline (or answers early).
+      const clock: Clock.Clock = {
+        ...live,
+        sleep: (duration) =>
+          Duration.toMillis(duration) === 5_000
+            ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(deadline)))
+            : live.sleep(duration),
+      }
+      const handler = Context.get(server.context, HttpRouter.HttpRouter)
+        .asHttpEffect()
+        .pipe(HttpEffect.toWebHandlerWith(Context.add(server.context, Clock.Clock, clock)))
+      const request = yield* Effect.promise((signal) =>
+        handler(new Request(defaultURL(location.path), { signal })),
+      ).pipe(Effect.forkScoped)
+      yield* Effect.raceFirst(Deferred.await(waiting), Fiber.await(request).pipe(Effect.asVoid))
+      yield* Deferred.succeed(state === "settles" ? release : deadline, undefined)
+
+      const response = yield* Fiber.join(request)
+      const body: unknown = yield* Effect.promise(() => response.json())
+      if (state === "settles") {
+        expect(response.status).toBe(200)
+        expect(body).toMatchObject({
+          location: { directory: location.path },
+          data: { providerID: "custom", id: "chat" },
+        })
+      } else {
+        expect(response.status).toBe(503)
+        expect(body).toMatchObject({ _tag: "ServiceUnavailableError", service: "plugin" })
+      }
+    }),
+  )
+}
+
+it.live("returns null when no default exists after a plugin fails to activate", () =>
+  Effect.gen(function* () {
+    const location = yield* tmpdirScoped()
+    const attempted = yield* Deferred.make<void>()
+    const server = yield* serveRoutes({
+      ...defaultOptions,
+      config: { directory: location.path, project: false },
+    })
+    yield* Context.get(server.context, SdkPlugins.Service).register(
+      define({
+        id: "failed-activation",
+        effect: () => Deferred.succeed(attempted, undefined).pipe(Effect.andThen(Effect.die("fixture activation failed"))),
+      }),
+    )
+    const response = yield* Effect.promise(() => server.fetch(defaultURL(location.path)))
+
+    expect(response.status).toBe(200)
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      location: { directory: location.path },
+      data: null,
+    })
+    expect(yield* Deferred.isDone(attempted)).toBe(true)
+  }),
+)
 
 it.live("lists configured models filtered by type", () =>
   Effect.gen(function* () {
