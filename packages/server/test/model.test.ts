@@ -52,7 +52,12 @@ for (const state of ["settles", "stalls"] as const) {
       const live = yield* Clock.Clock
       // Hold plugin activation until the request starts its deadline (or answers early).
       const clock: Clock.Clock = {
-        ...live,
+        currentTimeMillisUnsafe: () => live.currentTimeMillisUnsafe(),
+        currentTimeMillis: live.currentTimeMillis,
+        currentTimeNanosUnsafe: () => live.currentTimeNanosUnsafe(),
+        currentTimeNanos: live.currentTimeNanos,
+        monotonicTimeNanosUnsafe: () => live.monotonicTimeNanosUnsafe(),
+        monotonicTimeNanos: live.monotonicTimeNanos,
         sleep: (duration) =>
           Duration.toMillis(duration) === 5_000
             ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(deadline)))
@@ -68,17 +73,14 @@ for (const state of ["settles", "stalls"] as const) {
       yield* Deferred.succeed(state === "settles" ? release : deadline, undefined)
 
       const response = yield* Fiber.join(request)
-      const body: unknown = yield* Effect.promise(() => response.json())
-      if (state === "settles") {
-        expect(response.status).toBe(200)
-        expect(body).toMatchObject({
-          location: { directory: location.path },
-          data: { providerID: "custom", id: "chat" },
-        })
-      } else {
-        expect(response.status).toBe(503)
-        expect(body).toMatchObject({ _tag: "ServiceUnavailableError", service: "plugin" })
-      }
+      const text = yield* Effect.promise(() => response.text())
+      expect(response.status, text).toBe(state === "settles" ? 200 : 503)
+      const body: unknown = JSON.parse(text)
+      expect(body).toMatchObject(
+        state === "settles"
+          ? { location: { directory: location.path }, data: { providerID: "custom", id: "chat" } }
+          : { _tag: "ServiceUnavailableError", service: "plugin" },
+      )
     }),
   )
 }
