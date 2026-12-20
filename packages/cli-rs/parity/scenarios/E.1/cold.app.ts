@@ -1,5 +1,5 @@
-// A cold Location (AGENTS.md "Plugin Loading"): the catalogs answer before the plugins load, so agents, models,
-// providers, and commands are empty. The home shows no agent or model line, and the model picker opens empty.
+// Model, agent, and provider lists and the default-model read wait for activation; command reads return snapshots.
+// This fixture returns empty lists to test the home and model picker with no entries.
 import { defineApp, HOME_PLACEHOLDER } from "../../lib/app"
 
 const empty = { json: { location: { directory: "/tmp/opencode/packages/tui" }, data: [] } }

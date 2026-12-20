@@ -1,5 +1,5 @@
-//! A cold Location (AGENTS.md "Plugin Loading"): the server answers catalog reads before its plugins load, so the
-//! first lists are empty. The TUI fills them in from the `*.updated` events, without a restart.
+//! Model, agent, and provider lists and the default-model read wait for activation; other reads, such as commands,
+//! return snapshots. This in-memory fixture supplies empty lists to test that `*.updated` events fill them in.
 
 use crate::support::{self, DIRECTORY};
 

@@ -1,6 +1,6 @@
-// A cold Location (AGENTS.md "Plugin Loading"): the catalogs answer empty until the plugins load, here once a
-// prompt was sent. The `*.updated` events that follow fill in the status row's model and provider names and the
-// server's `/` commands, without a restart.
+// Model, agent, and provider lists and the default-model read wait for activation; command reads return snapshots.
+// This fixture supplies empty lists until a prompt is sent, then uses `*.updated` events to test refreshing
+// the status row and `/` commands without a restart.
 import type { Logged, Route } from "../../lib/fake-server"
 import { definePty } from "../../pty/run"
 import { config, leave } from "./fixture"

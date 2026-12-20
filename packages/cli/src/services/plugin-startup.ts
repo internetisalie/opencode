@@ -1,8 +1,8 @@
 import type { OpenCodeClient } from "@opencode/client"
 import { Effect, Schedule } from "effect"
 
-// Catalog reads return whatever is loaded, and a cold Location lists no plugins until its first activation.
-// One-shot commands read once and exit, so they give that activation a moment before reading.
+// Model, agent, and provider lists and the default-model read wait for activation; other reads return snapshots.
+// A cold Location can return an empty plugin list. This helper polls that list before a one-shot command reads.
 export const waitForPlugins = (client: OpenCodeClient, directory: string) =>
   Effect.tryPromise((signal) => client.plugin.list({ location: { directory } }, { signal })).pipe(
     Effect.repeat({

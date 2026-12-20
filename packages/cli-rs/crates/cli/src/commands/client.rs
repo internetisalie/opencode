@@ -101,9 +101,9 @@ pub fn here() -> error::Result<LocationQueryInput> {
     Ok(LocationQueryInput { directory: Some(std::env::current_dir()?.to_string_lossy().into_owned()) })
 }
 
-/// `waitForPlugins`: catalog reads return whatever is loaded, and a cold location lists no plugins until its first
-/// activation, so one-shot commands poll the plugin list every 25 ms, for up to 5 s, until it has one. A failed
-/// read stops the wait.
+/// Model, agent, and provider lists and the default-model read wait for activation; other reads return snapshots.
+/// A cold location can return an empty plugin list. One-shot commands poll it at 25 ms intervals, stopping
+/// at the first entry, a failed read, or a read that finishes at or after the five-second deadline.
 pub async fn wait_for_plugins(client: &Client, location: Option<LocationQueryInput>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let input = opencode_api::generated::types::PluginListInput { location };
