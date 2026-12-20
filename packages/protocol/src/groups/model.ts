@@ -25,7 +25,7 @@ export const ModelGroup = HttpApiGroup.make("server.model")
           identifier: "model.list",
           summary: "List models",
           description:
-            "Retrieve the current snapshot of available models of the requested types, chat by default, ordered by release date within each type. The snapshot may precede initial plugin settlement.",
+            "Retrieve available models of the requested types, chat by default, ordered by release date within each type.",
         }),
       ),
   )
