@@ -1,11 +1,13 @@
 import { FileSystem } from "@opencode/core/filesystem";
 import { Location } from "@opencode/core/location";
 import { LocationServiceMap } from "@opencode/core/location-service-map";
+import { Plugin } from "@opencode/core/plugin/service";
 import { AbsolutePath } from "@opencode/core/schema";
 import { Session } from "@opencode/core/session";
 import {
   LocationNotFoundError,
   InvalidRequestError,
+  ServiceUnavailableError,
 } from "@opencode/protocol/errors";
 import { Effect, Layer, Schema } from "effect";
 import { HttpServerRequest } from "effect/http";
@@ -49,6 +51,19 @@ export function response<A, E, R>(data: Effect.Effect<A, E, R>) {
     };
   });
 }
+
+export const awaitCatalogue: Effect.Effect<void, ServiceUnavailableError, Plugin.Service> = Plugin.awaitActivation.pipe(
+  Effect.timeoutOrElse({
+    duration: "5 seconds",
+    orElse: () =>
+      Effect.fail(
+        new ServiceUnavailableError({
+          message: "Location plugins did not finish activating",
+          service: "plugin",
+        }),
+      ),
+  }),
+);
 
 const decodeSessionID = Schema.decodeUnknownEffect(Session.ID);
 

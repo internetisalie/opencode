@@ -15,14 +15,25 @@ const defaultOptions = {
   fs: { filewatcher: false },
 } as const
 
-function defaultURL(directory: string): URL {
-  const url = new URL("/api/model/default", "http://opencode.local")
+function catalogueURL(directory: string, route: string = "/api/model/default"): URL {
+  const url = new URL(route, "http://opencode.local")
   url.searchParams.set("location[directory]", directory)
   return url
 }
 
-for (const state of ["settles", "stalls"] as const) {
-  it.live(`reads the default on the first request when location activation ${state}`, () =>
+const catalogueReads = [
+  { route: "/api/model", list: true, identity: { id: "chat", providerID: "custom" } },
+  { route: "/api/agent", list: true, identity: { id: "reviewer" } },
+  { route: "/api/provider", list: true, identity: { id: "custom" } },
+  { route: "/api/model/default", list: false, identity: { id: "chat", providerID: "custom" } },
+] as const
+
+const readCases = catalogueReads.flatMap((read) =>
+  (["settles", "stalls"] as const).map((state) => ({ ...read, state })),
+)
+
+for (const { route, list, identity, state } of readCases) {
+  it.live(`first GET ${route} when activation ${state}`, () =>
     Effect.gen(function* () {
       const location = yield* tmpdirScoped()
       const release = yield* Deferred.make<void>()
@@ -35,6 +46,7 @@ for (const state of ["settles", "stalls"] as const) {
           project: false,
           content: JSON.stringify({
             model: "custom/chat",
+            agents: { reviewer: { description: "Reviews changes" } },
             providers: {
               custom: {
                 package: "@opencode/ai/providers/openai-compatible/responses",
@@ -67,7 +79,7 @@ for (const state of ["settles", "stalls"] as const) {
         .asHttpEffect()
         .pipe(HttpEffect.toWebHandlerWith(Context.add(server.context, Clock.Clock, clock)))
       const request = yield* Effect.promise((signal) =>
-        handler(new Request(defaultURL(location.path), { signal })),
+        handler(new Request(catalogueURL(location.path, route), { signal })),
       ).pipe(Effect.forkScoped)
       yield* Effect.raceFirst(Deferred.await(waiting), Fiber.await(request).pipe(Effect.asVoid))
       yield* Deferred.succeed(state === "settles" ? release : deadline, undefined)
@@ -76,11 +88,25 @@ for (const state of ["settles", "stalls"] as const) {
       const text = yield* Effect.promise(() => response.text())
       expect(response.status, text).toBe(state === "settles" ? 200 : 503)
       const body: unknown = JSON.parse(text)
-      expect(body).toMatchObject(
-        state === "settles"
-          ? { location: { directory: location.path }, data: { providerID: "custom", id: "chat" } }
-          : { _tag: "ServiceUnavailableError", service: "plugin" },
-      )
+      if (state === "stalls") {
+        expect(body).toEqual({
+          _tag: "ServiceUnavailableError",
+          message: "Location plugins did not finish activating",
+          service: "plugin",
+        })
+        return
+      }
+      if (!isRecord(body) || !isRecord(body["location"])) throw new Error(`Expected a located response: ${text}`)
+      expect(body["location"]["directory"]).toBe(location.path)
+      const data = body["data"]
+      expect(Array.isArray(data)).toBe(list)
+      const entries = Array.isArray(data) ? data : [data]
+      const configured = entries.filter(isRecord).filter((entry) => entry["id"] === identity.id)
+      expect(
+        configured.map((entry) =>
+          "providerID" in identity ? { id: entry["id"], providerID: entry["providerID"] } : { id: entry["id"] },
+        ),
+      ).toEqual([identity])
     }),
   )
 }
@@ -99,7 +125,7 @@ it.live("returns null when no default exists after a plugin fails to activate", 
         effect: () => Deferred.succeed(attempted, undefined).pipe(Effect.andThen(Effect.die("fixture activation failed"))),
       }),
     )
-    const response = yield* Effect.promise(() => server.fetch(defaultURL(location.path)))
+    const response = yield* Effect.promise(() => server.fetch(catalogueURL(location.path)))
 
     expect(response.status).toBe(200)
     expect(yield* Effect.promise(() => response.json())).toMatchObject({

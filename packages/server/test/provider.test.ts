@@ -8,7 +8,7 @@ import { it } from "../../core/test/lib/effect"
 import { createRoutes } from "../src/routes"
 
 it.live(
-  "catalog reads answer while plugins are still activating",
+  "unrelated reads answer while plugins are still activating",
   () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped("opencode-provider-endpoints-")
@@ -37,6 +37,7 @@ it.live(
           },
         }).pipe(Layer.provide(HttpServer.layerServices)),
       )
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
       const sdk = Context.get(context, SdkPlugins.Service)
       yield* sdk.register(
         Plugin.define({
@@ -63,26 +64,20 @@ it.live(
             }),
           )
         })
-      // Config providers and agents activate after SDK plugins. Reads return the current snapshot without waiting,
-      // and clients refresh on the matching *.updated events.
-      yield* request("GET", "/api/provider").pipe(Effect.timeout("2 seconds"))
-      yield* Deferred.await(started)
-      for (const route of ["/api/provider", "/api/agent", "/api/model", "/api/skill", "/api/integration"]) {
+      // These reads are not part of dispatch's catalogue and still return the current snapshot.
+      for (const route of ["/api/skill", "/api/integration"]) {
         const response = yield* request("GET", route).pipe(Effect.timeout("2 seconds"))
         expect(response.status).toBe(200)
       }
-      const list = yield* request("GET", "/api/provider").pipe(Effect.timeout("2 seconds"))
-      expect(yield* Effect.promise(() => list.json())).toMatchObject({
-        location: { directory: tmp.path },
-        data: expect.not.arrayContaining([expect.objectContaining({ id: "custom" })]),
-      })
+      yield* Deferred.await(started)
       const get = yield* request("GET", "/api/provider/custom").pipe(Effect.timeout("2 seconds"))
       expect(get.status).toBe(404)
       expect(yield* Effect.promise(() => get.json())).toMatchObject({
         _tag: "ProviderNotFoundError",
         providerID: "custom",
       })
-      yield* Deferred.succeed(release, undefined)
+      const agent = yield* request("GET", "/api/agent/reviewer").pipe(Effect.timeout("2 seconds"))
+      expect(agent.status).toBe(404)
     }),
   15_000,
 )
