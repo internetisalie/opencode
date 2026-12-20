@@ -214,10 +214,10 @@ const table = sqliteTable("session", {
 
 ## Plugin Loading
 
-- Plugins load asynchronously. Server handlers never wait for them (`Plugin.awaitActivation`), never retry until something appears, and never turn slow plugins into a timeout or 503. This applies to reads and to actions such as `generate.*`, `rpc.call`, `vcs.init` and `websearch.query`.
-- The server answers with what is loaded now: lists may be empty or partial on a cold Location, and an action whose model, provider or RPC hasn't loaded yet fails with not-found. That is expected, not a bug to fix on the server.
-- Clients are responsible for making sure what they need is loaded before they call. Long-lived clients refresh on the matching `*.updated` event (`model.updated`, `agent.updated`, `skill.updated`, `integration.updated`, `plugin.updated`, ...). One-shot clients (CLI commands, ACP, SDK callers) wait on their side, for example by polling `plugin.list` or the entry they need. See `packages/cli/src/services/plugin-startup.ts`.
-- Running the hooks that are registered and waiting for their result is fine (for example `hooks.trigger("session", "http.request", ...)`). What is not allowed is waiting for plugins to load first: if the plugin that adds a hook hasn't loaded yet, the call runs without that hook.
+- Plugins load asynchronously. Wait for location activation on `GET /api/model`, `GET /api/model/default`, `GET /api/agent`, and `GET /api/provider`. Return 503 if activation is still pending after five seconds. Plugin setup must not depend on a response from these HTTP routes at its own Location; use the in-process plugin context for reads during setup.
+- Other catalogue reads and actions such as `generate.*`, `rpc.call`, `vcs.init`, and `websearch.query` use the entries already loaded. Do not add an activation wait, retry, or timeout to those handlers. Snapshot lists may be empty or partial on a cold Location; actions with an unavailable entry return not-found.
+- For snapshot reads, long-lived clients refresh on the matching `*.updated` event. One-shot clients ensure that the entry they need is loaded before using it; see `packages/cli/src/services/plugin-startup.ts`.
+- Run registered hooks and wait for their results without waiting for additional hook registrations.
 
 ## Session Core
 

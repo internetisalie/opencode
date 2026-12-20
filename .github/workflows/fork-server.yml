@@ -115,6 +115,10 @@ jobs:
         working-directory: packages/plugin
         run: bun test test/host.test.ts
 
+      - name: Test SDK embedded catalogue activation
+        working-directory: packages/sdk
+        run: bun test test/embedded.test.ts
+
       - name: Test server routes, session handoff, and event streams
         working-directory: packages/server
         run: |

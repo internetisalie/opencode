@@ -40,9 +40,8 @@ const sessionID = (fixture: Fixture) => fixture.sdk.Session.ID.create()
 const location = (fixture: Fixture) =>
   fixture.sdk.Location.Ref.make({ directory: fixture.sdk.AbsolutePath.make(fixture.directory) })
 
-// The server doesn't wait for plugins, so an SDK caller waits until the plugin-provided entry it needs is loaded.
-// Activation imports the plugins and their provider packages: well under 1s locally, past 3s on a loaded CI runner.
-// It reads again after each event the host publishes, so it waits on activation's own updates rather than a poll.
+// GET /api/model, /api/model/default, /api/agent and /api/provider wait for activation.
+// For reads that still return snapshots, recheck on host events rather than polling.
 const loaded = <A, E, R>(
   opencode: { readonly events: { readonly subscribe: () => Stream.Stream<OpenCodeEvent, unknown> } },
   read: Effect.Effect<A, E, R>,
@@ -127,13 +126,14 @@ pluginTest("seeds host plugins from CreateOptions and loads delayed model plugin
     Effect.gen(function* () {
       const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.layer({ fallback: TestLLM.text("ready", "answer") })))
       const listedDuringSetup: number[] = []
-      // The plugin's setup stays pending until the SDK has answered a model read, so that read can't wait on it.
-      const answered = yield* Deferred.make<void>()
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
       const plugin = Plugin.define({
         id: "seeded-models",
         effect: (ctx) =>
           Effect.gen(function* () {
-            yield* Deferred.await(answered)
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(release)
             const before = yield* ctx.model.list()
             listedDuringSetup.push(before.data.length)
             yield* ctx.provider.transform((providers) => {
@@ -169,16 +169,14 @@ pluginTest("seeds host plugins from CreateOptions and loads delayed model plugin
         },
       )
 
-      const defaultModel = yield* loaded(
-        opencode,
-        opencode.model
-          .default({ location: location(fixture) })
-          .pipe(Effect.tap(() => Deferred.succeed(answered, undefined))),
-        (model) => model.data?.providerID === "seeded",
-      )
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const coldRead = yield* opencode.model.default({ location: location(fixture) }).pipe(Effect.forkScoped)
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.await(coldRead).pipe(Effect.asVoid))
+      yield* Deferred.succeed(release, undefined)
+      const defaultModel = yield* Fiber.join(coldRead)
       const generated = yield* opencode.experimental.generate.text({ prompt: "Say ready" })
 
-      expect(listedDuringSetup.length).toBeGreaterThan(0)
+      expect(listedDuringSetup).toHaveLength(1)
       expect(defaultModel.data).toMatchObject({
         providerID: "seeded",
         id: "fictional-chat",
@@ -192,7 +190,8 @@ pluginTest("seeds host plugins from CreateOptions and loads delayed model plugin
 pluginTest("OpenCodeWorkerd seeds plugins before cold model resolution", () =>
   withEmbedded("opencode-workerd-seeded-plugin-", (fixture) =>
     Effect.gen(function* () {
-      const answered = yield* Deferred.make<void>()
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
       const opencode = yield* OpenCodeWorkerd.create({
         storage: makeDurableObjectStorage(),
         models: { fetch: false },
@@ -202,7 +201,8 @@ pluginTest("OpenCodeWorkerd seeds plugins before cold model resolution", () =>
             id: "workerd-seeded-models",
             effect: (ctx) =>
               Effect.gen(function* () {
-                yield* Deferred.await(answered)
+                yield* Deferred.succeed(started, undefined)
+                yield* Deferred.await(release)
                 yield* ctx.model.list()
                 yield* ctx.provider.transform((providers) => {
                   providers.update(fixture.sdk.Provider.ID.make("workerd-seeded"), (provider) => {
@@ -222,15 +222,15 @@ pluginTest("OpenCodeWorkerd seeds plugins before cold model resolution", () =>
         ],
       })
 
-      const selected = yield* loaded(
-        opencode,
-        opencode.model
-          .default({
-            location: fixture.sdk.Location.Ref.make({ directory: fixture.sdk.AbsolutePath.make("/workspace") }),
-          })
-          .pipe(Effect.tap(() => Deferred.succeed(answered, undefined))),
-        (model) => model.data?.providerID === "workerd-seeded",
-      )
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const coldRead = yield* opencode.model
+        .default({
+          location: fixture.sdk.Location.Ref.make({ directory: fixture.sdk.AbsolutePath.make("/workspace") }),
+        })
+        .pipe(Effect.forkScoped)
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.await(coldRead).pipe(Effect.asVoid))
+      yield* Deferred.succeed(release, undefined)
+      const selected = yield* Fiber.join(coldRead)
       expect(selected.data).toMatchObject({
         providerID: "workerd-seeded",
         id: "fictional-chat",

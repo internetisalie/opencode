@@ -8,8 +8,8 @@ import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import type { ServerOptions } from "../../src/options"
 import { createRoutes } from "../../src/routes"
 
-// The server never waits for a Location's plugins to load. A test that sets up a Location does, so it can
-// exercise plugin-provided entries without polling.
+// GET /api/model, /api/model/default, /api/agent and /api/provider wait for activation.
+// Use this fixture before exercising plugin-provided entries via snapshot routes.
 export const pluginsLoaded = (context: Context.Context<LocationServiceMap.Service>, directory: string) =>
   Plugin.awaitActivation.pipe(
     Effect.provide(
