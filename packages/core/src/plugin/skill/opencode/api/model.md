@@ -2,7 +2,7 @@
 
 ## GET /api/model
 
-Retrieve the current snapshot of available models of the requested types, chat by default, ordered by release date within each type. The snapshot may precede initial plugin settlement.
+Retrieve available models of the requested types, chat by default, ordered by release date within each type.
 
 Parameters:
 - `types?: Model.Type | Model.Type[]` Only list models of these types. Defaults to chat, the only type offered for sessions.

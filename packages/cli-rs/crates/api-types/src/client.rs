@@ -38,7 +38,7 @@ pub fn location_reload() -> Call<()> {
 
 /// `GET /api/agent` (`list`)
 pub fn agent_list(input: &AgentListInput) -> Call<AgentListOutput> {
-    let mut call = Call::new("GET", "/api/agent".to_owned(), Reply::Json, 200, &[400, 401, 404]);
+    let mut call = Call::new("GET", "/api/agent".to_owned(), Reply::Json, 200, &[400, 401, 404, 503]);
     if let Some(value) = &input.location {
         call.query("location", value);
     }
