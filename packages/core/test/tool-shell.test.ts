@@ -1305,13 +1305,14 @@ describe("ShellTool", () => {
               if (event.tool === "shell" && event.status === "completed") inputs.push(event.input)
             }),
           )
+          const input = { command: helloCommand, title: "  Print hello  " }
           const result = yield* runScript(registry, "call-durable-bigint", {
-            code: `return await tools.shell(${JSON.stringify({ command: helloCommand })})`,
+            code: `return await tools.shell(${JSON.stringify(input)})`,
           })
           // The BigInt cannot be saved, so the decoded input stands in rather than failing after the spawn.
           expect(result.status).toBe("completed")
           expect(JSON.parse(result.output.output)).toMatchObject({ exitCode: 0, output: "hello" })
-          expect(inputs).toEqual([{ command: helloCommand }])
+          expect(inputs).toEqual([input])
         }),
       )
     }),
@@ -2268,10 +2269,8 @@ describe("ShellTool", () => {
             Stream.runForEach((event) => Queue.offer(notices, event.data.item.payload)),
             Effect.forkScoped({ startImmediately: true }),
           )
-          const result = yield* executeTool(
-            registry,
-            call({ command: progressOverflowCommand(6, "release"), timeout: 10 }, "call-auto-background"),
-          )
+          const command = progressOverflowCommand(6, "release")
+          const result = yield* executeTool(registry, call({ command, title: "Print six characters", timeout: 10 }))
           const id = ID.make(String(result.metadata?.shellID))
           const shell = yield* Shell.Service
           const info = yield* shell.get(id)
@@ -2299,8 +2298,10 @@ describe("ShellTool", () => {
             text: `Command moved to the background (shell ID: ${id}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}\n\nThe command did not finish within its timeout of 0.01 seconds and was moved to the background. Do not start another copy while it is running.`,
           })
           expect(info.status).toBe("running")
-          expect((yield* shell.list()).map((item) => item.id)).toEqual([id])
-
+          const jobs = yield* Job.Service
+          expect(yield* jobs.backgroundJobs).toMatchObject([
+            { id, status: "running", title: "Print six characters", command },
+          ])
           yield* Effect.promise(() => Bun.write(path.join(tmp.path, "release"), ""))
           const finished = yield* shell.wait(id)
           expect(finished).toMatchObject({
@@ -2413,19 +2414,18 @@ describe("ShellTool", () => {
     }),
   )
 
-  it.live("still cancels a timeout-promoted shell through its existing job handle", () =>
+  it.live("uses the command for a blank title and cancels the timeout-promoted job", () =>
     withTempDir((tmp) => {
       reset()
       return withSession(tmp.path, (registry) =>
         Effect.gen(function* () {
-          const result = yield* executeTool(
-            registry,
-            call({ command: progressOverflowCommand(0, "release"), timeout: 10 }),
-          )
+          const command = progressOverflowCommand(0, "release")
+          const result = yield* executeTool(registry, call({ command, title: " \t ", timeout: 10 }))
           const id = ID.make(String(result.metadata?.shellID))
           const shell = yield* Shell.Service
           expect((yield* shell.get(id)).status).toBe("running")
           const jobs = yield* Job.Service
+          expect(yield* jobs.backgroundJobs).toMatchObject([{ id, title: command, command }])
           expect(yield* jobs.cancel(id)).toMatchObject({ id, status: "cancelled" })
           // Cancelling stops the command and keeps it, output file included.
           expect((yield* shell.wait(id)).status).toBe("killed")
