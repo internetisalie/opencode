@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
-import { OpenCode } from "@opencode/client"
+import { OpenCode, type ExperimentalJobListOutput } from "@opencode/client"
 import { Database } from "@opencode/core/database/database"
 import { Job } from "@opencode/core/job"
 import { Session } from "@opencode/core/session"
@@ -20,8 +20,9 @@ const client = (handler: (request: Request) => Promise<Response>) =>
     }),
   })
 
-for (const title of ["  Print fixture output  ", undefined]) {
-  it.live(`lists a native shell job ${title === undefined ? "without" : "with"} a model title`, () =>
+for (const title of ["  Print fixture output  ", undefined, null]) {
+  const kind = title === null ? "with a null" : title === undefined ? "without a" : "with a"
+  it.live(`lists a native shell job ${kind} model title`, () =>
     Effect.gen(function* () {
       const fixture = yield* shellJobFixture(title)
       const api = client(fixture.handler)
@@ -29,13 +30,19 @@ for (const title of ["  Print fixture output  ", undefined]) {
       const running = yield* fixture.running(sessionID)
       yield* Effect.promise(() => api.session.prompt({ sessionID, text: "Run the fixture command" }))
       const id = yield* running
-      const list = () => Effect.promise(() => api.experimental.job.list({ sessionID, kind: "shell" }))
-      const expected = {
-        id,
-        shellID: id,
-        command: fixture.input.command,
-        title: title === undefined ? fixture.input.command : "Print fixture output",
-      }
+      const list = (): Effect.Effect<ExperimentalJobListOutput> =>
+        Effect.promise(() => api.experimental.job.list({ sessionID, kind: "shell" }))
+      expect(yield* fixture.advertised).toMatchObject({
+        required: ["command"],
+        properties: {
+          title: {
+            anyOf: [{ type: "string" }, { type: "null" }],
+            description: expect.stringMatching(/omitted or blank, the command is used as the title/),
+          },
+        },
+      })
+      const command = fixture.input.command
+      const expected = { id, shellID: id, command, title: title == null ? command : "Print fixture output" }
       expect(yield* list()).toMatchObject([{ ...expected, status: "running" }])
       const messages = yield* Effect.promise(() => api.message.list({ sessionID }))
       const inputs = messages.data.flatMap((message) =>
@@ -44,10 +51,11 @@ for (const title of ["  Print fixture output  ", undefined]) {
           : [],
       )
       expect(inputs).toEqual([fixture.input])
-
       yield* fixture.release
       expect(yield* fixture.completed).toBe(id)
       expect(yield* list()).toMatchObject([{ ...expected, status: "completed" }])
+      yield* fixture.deliverCompletion
+      expect(yield* list()).toEqual([])
       const { data } = yield* Effect.promise(() => api.shell.output({ id, location: fixture.location }))
       expect(data.output).toBe("shell fixture output")
     }).pipe(Effect.timeout("20 seconds")),

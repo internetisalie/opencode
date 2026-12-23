@@ -91,8 +91,8 @@ const withPersistent = <Fields extends Schema.Struct.Fields>(base: Schema.Struct
 const input = (wait: boolean, persistent = false) => {
   const base = Schema.Struct({
     command: Schema.String.annotate({ description: "Shell command string to execute" }),
-    title: Schema.optionalKey(Schema.String).annotate({
-      description: 'Include a short, human-readable task title for each call (e.g. "Run the unit tests").',
+    title: Schema.optionalKey(Schema.NullOr(Schema.String)).annotate({
+      description: "Prefer a short, human-readable task title. If omitted or blank, the command is used as the title.",
     }),
     workdir: Schema.optionalKey(Schema.String).annotate({
       description:
