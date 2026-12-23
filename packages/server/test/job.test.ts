@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
-import { OpenCode, type ExperimentalJobListOutput } from "@opencode/client"
+import { OpenCode } from "@opencode/client"
 import { Database } from "@opencode/core/database/database"
 import { Job } from "@opencode/core/job"
 import { Session } from "@opencode/core/session"
@@ -30,7 +30,7 @@ for (const title of ["  Print fixture output  ", undefined, null]) {
       const running = yield* fixture.running(sessionID)
       yield* Effect.promise(() => api.session.prompt({ sessionID, text: "Run the fixture command" }))
       const id = yield* running
-      const list = (): Effect.Effect<ExperimentalJobListOutput> =>
+      const list = (): Effect.Effect<Awaited<ReturnType<typeof api.experimental.job.list>>> =>
         Effect.promise(() => api.experimental.job.list({ sessionID, kind: "shell" }))
       expect(yield* fixture.advertised).toMatchObject({
         required: ["command"],
