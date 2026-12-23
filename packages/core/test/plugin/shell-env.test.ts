@@ -6,14 +6,31 @@ import { PluginHost } from "@opencode/core/plugin/host"
 import { ShellEnvPlugin } from "@opencode/core/plugin/shell-env"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import type { SessionDomain } from "@opencode/plugin/effect/session"
+import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { SessionMetadata } from "@opencode/schema/session-metadata"
-import { Effect } from "effect"
+import { Cause, Effect, Exit, Logger, type Scope } from "effect"
 import { withTempDir } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
 
 const it = testEffect(PluginTestLayer)
-const runtime = (sessionID: Session.ID) => ({ LOOM_SESSION_ID: sessionID, LOOM_HARNESS: "opencode" })
+type ShellEnvironment = ShellCreateBefore["env"]
+type SessionCreation = ReturnType<Session.Interface["create"]>
+type SetupServices = Effect.Services<ReturnType<typeof PluginHost.make>> | Plugin.Service | Scope.Scope
+type Lookup = SessionDomain["get"]
+
+interface HookHarness {
+  readonly create: (directory: string, metadata?: SessionMetadata) => SessionCreation
+  readonly shellEnv: (sessionID?: Session.ID, env?: ShellEnvironment) => Effect.Effect<ShellEnvironment>
+}
+
+interface SetupOptions {
+  readonly platform?: NodeJS.Platform
+  readonly lookup?: (input: Parameters<Lookup>[0], native: Lookup) => ReturnType<Lookup>
+}
+
+const runtime = (sessionID: Session.ID): ShellEnvironment => ({ LOOM_SESSION_ID: sessionID, LOOM_HARNESS: "opencode" })
 const inherited = {
   PATH: "/bin",
   LOOM_SERVICE_URL: "https://example.test",
@@ -22,38 +39,48 @@ const inherited = {
   OPENCODE_SESSION_ID: "native",
 }
 
-const setup = (metadataOverride?: SessionMetadata) =>
+const setup = (options: SetupOptions = {}): Effect.Effect<HookHarness, never, SetupServices> =>
   Effect.gen(function* () {
     const plugins = yield* Plugin.Service
     const sessions = yield* Session.Service
     const hooks = yield* PluginHooks.Service
     const context = yield* PluginHost.make(plugins, "test")
-    yield* ShellEnvPlugin.Plugin.effect(
-      metadataOverride === undefined
-        ? context
-        : {
-            ...context,
-            session: {
-              ...context.session,
-              get: (input) =>
-                context.session.get(input).pipe(Effect.map((session) => ({ ...session, metadata: metadataOverride }))),
-            },
-          },
-    )
-    const create = (directory: string, metadata?: SessionMetadata) =>
+    const plugin = options.platform === undefined ? ShellEnvPlugin.Plugin : ShellEnvPlugin.make(options.platform)
+    yield* plugin.effect({
+      ...context,
+      session: {
+        ...context.session,
+        get: (input) => options.lookup?.(input, context.session.get) ?? context.session.get(input),
+      },
+    })
+    const create = (directory: string, metadata?: SessionMetadata): SessionCreation =>
       sessions.create({
         title: "unrelated.title",
         location: Location.Ref.make({ directory: AbsolutePath.make(directory) }),
         metadata,
       })
-    const shellEnv = (sessionID?: Session.ID, env: Record<string, string | undefined> = { ...inherited }) =>
-      Effect.gen(function* () {
-        const payload = { command: "true", cwd: ".", timeout: 0, shell: "sh", env, sessionID }
-        yield* hooks.trigger("shell", "create.before", payload)
-        return payload.env
-      })
+    const shellEnv = (
+      sessionID?: Session.ID,
+      env: ShellEnvironment = { ...inherited },
+    ): Effect.Effect<ShellEnvironment> =>
+      hooks
+        .trigger("shell", "create.before", { command: "true", cwd: ".", timeout: 0, shell: "sh", env, sessionID })
+        .pipe(Effect.map((event) => event.env))
     return { create, shellEnv }
   })
+
+function observeWarnings<A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<{ exit: Exit.Exit<A, E>; warnings: readonly unknown[] }, never, R> {
+  return Effect.gen(function* () {
+    const warnings: unknown[] = []
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") warnings.push(entry.message)
+    })
+    const exit = yield* effect.pipe(Effect.provide(Logger.layer([logger])), Effect.exit)
+    return { exit, warnings }
+  })
+}
 
 it.live("projects a dispatch item and new scalar fields from loom only", () =>
   withTempDir((tmp) =>
@@ -154,6 +181,32 @@ it.live("keeps runtime fields authoritative over direct and nested spellings", (
   ),
 )
 
+for (const platform of ["win32", "linux"] as const) {
+  it.live(`handles assigned environment case aliases on ${platform}`, () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const { create, shellEnv } = yield* setup({ platform })
+        const seat = yield* create(tmp.path, { loom: { lane: "sample.catalog", item: { id: "LCT-021" } } })
+        const kept = { ...inherited, Path: "/sample/bin", loom_service_url: "unrelated", loom_workspace: "ambient" }
+        const aliases = {
+          loom_session_id: "ambient-id",
+          LoOm_HaRnEsS: "ambient-harness",
+          loom_project: "ambient-project",
+          loom_item_id: "ambient-item",
+        }
+        expect(yield* shellEnv(seat.id, { ...kept, ...aliases })).toEqual({
+          ...kept,
+          ...(platform === "linux" ? aliases : {}),
+          ...runtime(seat.id),
+          LOOM_PROJECT: "sample",
+          LOOM_LANE: "sample.catalog",
+          LOOM_ITEM_ID: "LCT-021",
+        })
+      }),
+    ),
+  )
+}
+
 it.live("derives a project only from a valid projected lane, and preserves an explicit empty project", () =>
   withTempDir((tmp) =>
     Effect.gen(function* () {
@@ -187,7 +240,10 @@ it.live("walks deep metadata without recursing or projecting inherited members",
       let branch: SessionMetadata = { leaf: "value" }
       for (let i = 0; i < depth; i++) branch = { step: branch }
       // Supply the deep JSON at the lookup boundary, independently of the database encoder.
-      const { create, shellEnv } = yield* setup({ loom: { __proto__: { role: "inherited" }, ...branch } })
+      const metadata = { loom: { __proto__: { role: "inherited" }, ...branch } }
+      const { create, shellEnv } = yield* setup({
+        lookup: (input, native) => native(input).pipe(Effect.map((session) => ({ ...session, metadata }))),
+      })
       const seat = yield* create(tmp.path)
       expect(yield* shellEnv(seat.id)).toEqual({
         ...inherited,
@@ -198,11 +254,47 @@ it.live("walks deep metadata without recursing or projecting inherited members",
   ),
 )
 
-it.live("leaves no-session calls untouched and still sets runtime variables on lookup failure", () =>
+it.live("leaves no-session calls untouched and warns when the native session is missing", () =>
   Effect.gen(function* () {
     const { shellEnv } = yield* setup()
     const missing = Session.ID.make("ses_missing_shell_env")
-    expect(yield* shellEnv()).toEqual(inherited)
-    expect(yield* shellEnv(missing)).toEqual({ ...inherited, ...runtime(missing) })
+    expect(yield* observeWarnings(shellEnv())).toEqual({ exit: Exit.succeed(inherited), warnings: [] })
+    expect(yield* observeWarnings(shellEnv(missing))).toEqual({
+      exit: Exit.succeed({ ...inherited, ...runtime(missing) }),
+      warnings: [
+        [
+          "shell environment could not read the session",
+          { sessionID: missing, error: expect.stringContaining("Session.NotFoundError") },
+        ],
+      ],
+    })
+  }),
+)
+
+it.live("warns and keeps the shell runnable when the native lookup defects", () =>
+  Effect.gen(function* () {
+    const { shellEnv } = yield* setup({ lookup: () => Effect.die(new Error("session store read failed")) })
+    const id = Session.ID.make("ses_defect_shell_env")
+    expect(yield* observeWarnings(shellEnv(id))).toEqual({
+      exit: Exit.succeed({ ...inherited, ...runtime(id) }),
+      warnings: [
+        [
+          "shell environment could not read the session",
+          { sessionID: id, error: expect.stringContaining("session store read failed") },
+        ],
+      ],
+    })
+  }),
+)
+
+it.live("preserves lookup interruption even when the cause also records a defect", () =>
+  Effect.gen(function* () {
+    const interruption = Cause.interrupt()
+    const cause = Cause.combine(Cause.die(new Error("interrupted session store read")), interruption)
+    const { shellEnv } = yield* setup({ lookup: () => Effect.failCause(cause) })
+    const env = { ...inherited }
+    const result = yield* observeWarnings(shellEnv(Session.ID.make("ses_interrupted_shell_env"), env))
+    expect(result).toEqual({ exit: Exit.failCause(interruption), warnings: [] })
+    expect(env).toEqual(inherited)
   }),
 )

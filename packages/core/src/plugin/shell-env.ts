@@ -1,33 +1,49 @@
 export * as ShellEnvPlugin from "./shell-env.js"
 
-import { define } from "@opencode/plugin/effect/plugin"
+import { define, type Plugin as EffectPlugin } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
-import { Effect } from "effect"
+import { Cause, Effect } from "effect"
 
 const LANE_ADDRESS = /^([a-z0-9-]+)\.[a-z0-9-]+$/
 
-export const Plugin = define({
-  id: "opencode.shell.env",
-  effect: Effect.fn("ShellEnvPlugin")(function* (ctx) {
-    yield* ctx.shell.hook("create.before", (event: ShellCreateBefore) =>
-      Effect.gen(function* () {
-        if (event.sessionID === undefined) return
-        const session = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("shell environment could not read the session", {
-              sessionID: event.sessionID,
-              error: String(error),
-            }).pipe(Effect.as(undefined)),
-          ),
-        )
-        Object.assign(event.env, projectEnvironment(session?.metadata), {
-          LOOM_SESSION_ID: event.sessionID,
-          LOOM_HARNESS: "opencode",
-        })
-      }),
-    )
-  }),
-})
+export const Plugin: EffectPlugin = make(process.platform)
+
+export function make(platform: NodeJS.Platform): EffectPlugin {
+  return define({
+    id: "opencode.shell.env",
+    effect: Effect.fn("ShellEnvPlugin")(function* (ctx) {
+      yield* ctx.shell.hook("create.before", (event: ShellCreateBefore) =>
+        Effect.gen(function* () {
+          const sessionID = event.sessionID
+          if (sessionID === undefined) return
+          const session = yield* Effect.suspend(() => ctx.session.get({ sessionID })).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterrupts(cause))
+                return Effect.failCause(Cause.fromReasons<never>(cause.reasons.filter(Cause.isInterruptReason)))
+              return Effect.logWarning("shell environment could not read the session", {
+                sessionID,
+                error: Cause.pretty(cause),
+              }).pipe(Effect.as(undefined))
+            }),
+          )
+          const assigned = {
+            ...projectEnvironment(session?.metadata),
+            LOOM_SESSION_ID: sessionID,
+            LOOM_HARNESS: "opencode",
+          }
+          if (platform === "win32") {
+            for (const key of Object.keys(event.env)) {
+              const canonical = key.toUpperCase()
+              if (key !== canonical && key.length === canonical.length && Object.hasOwn(assigned, canonical))
+                delete event.env[key]
+            }
+          }
+          Object.assign(event.env, assigned)
+        }),
+      )
+    }),
+  })
+}
 
 function projectEnvironment(metadata: unknown): Record<string, string> {
   if (!isObject(metadata) || !Object.hasOwn(metadata, "loom") || !isObject(metadata.loom)) return {}
