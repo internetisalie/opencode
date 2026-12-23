@@ -6,11 +6,22 @@ import { define } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Session } from "@opencode/schema/session"
 import { FSUtil } from "@opencode/util/fs-util"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 
 const SUPERVISOR_DIR = ".supervisor"
 const MANIFEST_FILE = "manifest.json"
 const CARD_FILE = ".loom.yml"
+const MANAGED_KEYS = [
+  "LOOM_LANE",
+  "LOOM_PROJECT",
+  "LOOM_SESSION_ID",
+  "LOOM_HARNESS",
+  "LOOM_ROLE",
+  "LOOM_WORKSPACE",
+  "LOOM_ITEM_REPOSITORY",
+  "LOOM_ITEM_REGISTER",
+  "LOOM_ITEM_ID",
+] as const
 
 // A lane's session title is its address, `<project>.<lane>`.
 const LANE_ADDRESS = /^([a-z0-9-]+)\.[a-z0-9-]+$/
@@ -23,6 +34,16 @@ const decodeManifest = Schema.decodeUnknownEffect(
 const decodeCard = Schema.decodeUnknownEffect(
   Schema.Struct({ profile: Schema.Struct({ project: Schema.Struct({ name: Schema.String }) }) }),
 )
+const EnvironmentValue = Schema.NonEmptyString.check(Schema.makeFilter((value) => !value.includes("\0")))
+const DispatchContext = Schema.Struct({
+  lane: EnvironmentValue,
+  role: EnvironmentValue,
+  workspace: EnvironmentValue,
+  item: Schema.NullOr(
+    Schema.Struct({ repository: EnvironmentValue, register: EnvironmentValue, id: EnvironmentValue }),
+  ),
+})
+const decodeDispatch = Schema.decodeUnknownOption(DispatchContext)
 
 export const laneFromTitle = (title: string | undefined) => {
   const match = title === undefined ? null : LANE_ADDRESS.exec(title)
@@ -90,23 +111,40 @@ export const Plugin = define({
         ),
       )
       if (!session) return {}
-      const lane = laneFromTitle(session.title)
-      if (lane) return lane
+      const dispatch = Option.getOrUndefined(decodeDispatch(session.metadata?.loom))
+      const lane = dispatch === undefined ? laneFromTitle(session.title) : undefined
+      if (lane) return { LOOM_LANE: lane.lane, LOOM_PROJECT: lane.project }
       const project = yield* seatProject(session.location.directory)
-      return project === undefined ? {} : { project }
+      return {
+        ...(project === undefined ? {} : { LOOM_PROJECT: project }),
+        ...(dispatch === undefined ? {} : dispatchEnv(dispatch)),
+      }
     })
 
     yield* ctx.shell.hook("create.before", (event: ShellCreateBefore) =>
       Effect.gen(function* () {
         if (event.sessionID === undefined) return
-        delete event.env.LOOM_LANE
-        delete event.env.LOOM_PROJECT
-        const found: { lane?: string; project?: string } = yield* origin(event.sessionID)
-        event.env.LOOM_SESSION_ID = event.sessionID
-        event.env.LOOM_HARNESS = "opencode"
-        if (found.lane !== undefined) event.env.LOOM_LANE = found.lane
-        if (found.project !== undefined) event.env.LOOM_PROJECT = found.project
+        for (const key of MANAGED_KEYS) delete event.env[key]
+        Object.assign(event.env, yield* origin(event.sessionID), {
+          LOOM_SESSION_ID: event.sessionID,
+          LOOM_HARNESS: "opencode",
+        })
       }),
     )
   }),
 })
+
+function dispatchEnv(dispatch: typeof DispatchContext.Type): Record<string, string> {
+  return {
+    LOOM_LANE: dispatch.lane,
+    LOOM_ROLE: dispatch.role,
+    LOOM_WORKSPACE: dispatch.workspace,
+    ...(dispatch.item === null
+      ? {}
+      : {
+          LOOM_ITEM_REPOSITORY: dispatch.item.repository,
+          LOOM_ITEM_REGISTER: dispatch.item.register,
+          LOOM_ITEM_ID: dispatch.item.id,
+        }),
+  }
+}
