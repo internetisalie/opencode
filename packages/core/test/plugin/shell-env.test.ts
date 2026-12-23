@@ -187,7 +187,7 @@ for (const platform of ["win32", "linux"] as const) {
       Effect.gen(function* () {
         const { create, shellEnv } = yield* setup({ platform })
         const seat = yield* create(tmp.path, { loom: { lane: "sample.catalog", item: { id: "LCT-021" } } })
-        const kept = { ...inherited, Path: "/sample/bin", loom_service_url: "unrelated", loom_workspace: "ambient" }
+        const kept = { ...inherited, Path: "/p", loom_service_url: "url", loom_workspace: "ws", LOOM_HARNEß: "keep" }
         const aliases = {
           loom_session_id: "ambient-id",
           LoOm_HaRnEsS: "ambient-harness",
