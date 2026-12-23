@@ -79,7 +79,6 @@ import { waitUntil } from "./lib/eventually"
 import { permissionLayer } from "./lib/permission"
 import { Expected } from "./lib/session-message"
 import { toolIdentity, executeTool, noToolCalls, registerToolPlugin, toolDefinitions } from "./lib/tool"
-import { dispatchContext, workspace } from "./plugin/shell-env-fixture"
 
 const sessionID = Session.ID.make("ses_shell_tool_test")
 const sessionModel = Model.Ref.make({ id: Model.ID.make("test"), providerID: Provider.ID.make("test") })
@@ -4374,34 +4373,31 @@ describe("ShellTool persistent shells", () => {
 })
 
 describe("ShellTool lane environment", () => {
-  const command = `printf '%s|' "$LOOM_LANE" "$LOOM_PROJECT" "$LOOM_SESSION_ID" "$LOOM_HARNESS" "$LOOM_ROLE" "$LOOM_WORKSPACE" "$LOOM_ITEM_REPOSITORY" "$LOOM_ITEM_REGISTER" "$LOOM_ITEM_ID"`
+  const command = `printf '%s|' "$LOOM_LANE" "$LOOM_PROJECT" "$LOOM_SESSION_ID" "$LOOM_HARNESS" "$OPENCODE_SESSION_ID" "$LOOM_ITEM_ID"`
   const test = isWindows || !Bun.which("sh") ? it.live.skip : it.live
 
-  test("a shell call reads the session's own lane or dispatch context", () =>
+  test("a shell reads projected metadata without letting it replace runtime identity", () =>
     withTempDir((tmp) => {
       reset()
       return withSession(tmp.path, (registry) =>
         Effect.gen(function* () {
           const hooks = yield* PluginHooks.Service
           const sessions = yield* Session.Service
-          yield* workspace(tmp.path, "from-manifest")
-          const location = Location.Ref.make({ directory: AbsolutePath.make(tmp.path) })
-          const input = { title: "loom.probe", model: sessionModel, location }
-          const lead = yield* sessions.create(input)
-          const seat = yield* sessions.create({ ...input, metadata: { loom: dispatchContext } })
+          const seat = yield* sessions.create({
+            model: sessionModel,
+            location: Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
+            metadata: {
+              loom: { lane: "sample.catalog", item: { id: "LCT-021" }, session: { id: "nested" }, harness: "fake" },
+            },
+          })
           yield* registerToolPlugin(ShellEnvPlugin.Plugin, {
             shell: { hook: (name, callback) => hooks.register("shell", name, callback) },
             session: { get: (input) => sessions.get(input.sessionID) },
           })
-          const seatOutput = `loom.catalog|from-manifest|${seat.id}|opencode|planner|/work/sample|loom/loom|docs/backlog/catalog|LCT-021|`
-          for (const [id, text] of [
-            [lead.id, `loom.probe|loom|${lead.id}|opencode||||||`],
-            [seat.id, seatOutput],
-            [sessionID, `|from-manifest|${sessionID}|opencode||||||`],
-          ] as const) {
-            const result = yield* executeTool(registry, { ...call({ command }, id), sessionID: id })
-            expect(result.content).toEqual([{ type: "text", text }])
-          }
+          const result = yield* executeTool(registry, { ...call({ command }, seat.id), sessionID: seat.id })
+          expect(result.content).toEqual([
+            { type: "text", text: `sample.catalog|sample|${seat.id}|opencode|${seat.id}|LCT-021|` },
+          ])
         }),
       )
     }))
