@@ -4376,7 +4376,7 @@ describe("ShellTool lane environment", () => {
   const command = `printf '%s|' "$LOOM_LANE" "$LOOM_PROJECT" "$LOOM_SESSION_ID" "$LOOM_HARNESS" "$OPENCODE_SESSION_ID" "$LOOM_ITEM_ID"`
   const test = isWindows || !Bun.which("sh") ? it.live.skip : it.live
 
-  test("a shell reads projected metadata without letting it replace runtime identity", () =>
+  test("a shell call reads the session metadata without letting it replace runtime identity", () =>
     withTempDir((tmp) => {
       reset()
       return withSession(tmp.path, (registry) =>
