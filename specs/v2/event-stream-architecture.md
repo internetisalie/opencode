@@ -142,7 +142,7 @@ Each `feed.subscribe` acquisition:
 
 1. Allocates one dropping queue, with a count of its unread bytes and the client's address, user agent and disconnect effect.
 2. Registers it synchronously.
-3. Returns a stream whose every pull reads up to 64 KiB of queued frames, or one larger frame, and gives their bytes back.
+3. Returns a stream whose every pull takes queued frames until it holds 64 KiB, so at most 64 KiB plus one frame, and gives their bytes back.
 4. Removes and shuts down the queue when the request scope closes.
 
 The raw handler acquires and registers the queue before prepending its connection-specific `server.connected` frame:

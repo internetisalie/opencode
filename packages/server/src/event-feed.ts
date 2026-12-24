@@ -8,7 +8,7 @@ import { Cause, Context, Effect, Exit, Layer, Queue, Schema, Scope, Stream } fro
 export const SubscriberCapacity = 4_096
 export const SubscriberByteCapacity = 64 * 1024 * 1024
 
-// The most bytes one read takes, unless its first event alone is larger.
+// A read takes events until it holds this many bytes, so its last event can pass it by any size.
 const ReadBytes = 64 * 1024
 
 export class SubscriberOverflowError extends Schema.TaggedError<SubscriberOverflowError>()(

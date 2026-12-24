@@ -141,5 +141,6 @@ it.live(
       yield* silent.closed
     }).pipe(Effect.provide(Logger.layer([logger])))
   },
+  // Covers building the server's routes and sending a client more than 64 MB in 1 MB events over a real socket.
   { timeout: 30_000 },
 )
