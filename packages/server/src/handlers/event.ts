@@ -47,9 +47,8 @@ function client(request: HttpServerRequest.HttpServerRequest): EventFeed.Client 
     address: Option.getOrUndefined(request.remoteAddress),
     userAgent: request.headers["user-agent"],
     disconnect: Effect.sync(() => {
-      // Embedded routes have no socket. Their response reads the stream only when the client does, and then fails.
+      // `toServerResponse` requires a request from a Node server.
       if (!(NodeHttpServerRequest.toIncomingMessage(request) instanceof IncomingMessage)) return
-      // Closing the response interrupts its fiber, which is otherwise waiting for the socket to accept a write.
       NodeHttpServerRequest.toServerResponse(request).destroy()
     }),
   }

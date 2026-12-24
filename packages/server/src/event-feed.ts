@@ -8,7 +8,7 @@ import { Cause, Context, Effect, Exit, Layer, Queue, Schema, Scope, Stream } fro
 export const SubscriberCapacity = 4_096
 export const SubscriberByteCapacity = 64 * 1024 * 1024
 
-// Events read together are written to the client as one chunk. Those are no longer counted, so a chunk stays small.
+// The most bytes one read takes, unless its first event alone is larger.
 const ReadBytes = 64 * 1024
 
 export class SubscriberOverflowError extends Schema.TaggedError<SubscriberOverflowError>()(
@@ -100,7 +100,7 @@ export const make = Effect.fn("EventFeed.make")(function* (
       if (!subscribers.delete(subscriber)) return Effect.void
       const held = { limit, events: Queue.sizeUnsafe(subscriber.queue), bytes: subscriber.bytes }
       Queue.failCauseUnsafe(subscriber.queue, Cause.fail(new SubscriberOverflowError(held)))
-      // A failed queue keeps its events for its reader, which may never read again.
+      // `failCauseUnsafe` leaves the queued events in the queue.
       Queue.shutdownUnsafe(subscriber.queue)
       return (subscriber.client?.disconnect ?? Effect.void).pipe(
         Effect.andThen(
