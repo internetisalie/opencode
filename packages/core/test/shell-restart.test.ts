@@ -139,15 +139,13 @@ describe("shell commands across a graceful restart", () => {
       () =>
         Effect.gen(function* () {
           const { daemon, llm, project, server } = yield* world
-          // The turn's first request runs the command; anything else (a title, the resumed turn) just answers.
           let turns = 0
           yield* llm.serve((request) =>
             request.tools.some((tool) => tool.name === "shell") && turns++ === 0
-              ? TestLLM.toolCall("call-restart", "shell", { command: idleCommand })
+              ? TestLLM.toolCall("call-restart", "shell", { command: idleCommand, title: "Wait for release" })
               : TestLLM.text("Done", "done"),
           )
 
-          // Server 1 starts the turn, which waits on the command, then shuts down.
           const first = yield* Scope.make()
           const one = yield* server(first)
           const sessions = Context.get(one, Session.Service)
@@ -166,7 +164,6 @@ describe("shell commands across a graceful restart", () => {
           expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
           yield* Scope.close(first, Exit.void)
 
-          // The shutdown stopped nothing and settled nothing.
           expect(command.lifecycle.status).toBe("running")
           expect(daemon.ops).not.toContain("signal")
           expect(turns).toBe(1)
@@ -175,7 +172,6 @@ describe("shell commands across a graceful restart", () => {
             daemon.exit(command.id, 0)
           }
 
-          // Server 2 takes the command back, settles the call and resumes the turn.
           const second = yield* Scope.make()
           yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
           const two = yield* server(second)
@@ -199,7 +195,10 @@ describe("shell commands across a graceful restart", () => {
             },
           ])
           if (!finished) {
-            // The resumed turn ends while the command still runs; its completion wakes the session again.
+            const jobs = Context.get(two, Job.Service)
+            expect(yield* jobs.backgroundJobs).toMatchObject([
+              { shellID, status: "running", title: "Wait for release", command: idleCommand },
+            ])
             yield* resumed.wait(session.id)
             expect(turns).toBe(2)
             daemon.exit(command.id, 0)

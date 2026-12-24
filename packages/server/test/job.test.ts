@@ -10,6 +10,7 @@ import { Deferred, Effect, Layer } from "effect"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "../src/fetch"
+import { shellJobFixture } from "./fixture/shell-job"
 
 const client = (handler: (request: Request) => Promise<Response>) =>
   OpenCode.make({
@@ -18,6 +19,48 @@ const client = (handler: (request: Request) => Promise<Response>) =>
       preconnect: fetch.preconnect,
     }),
   })
+
+for (const title of ["  Print fixture output  ", undefined, null]) {
+  const kind = title === null ? "with a null" : title === undefined ? "without a" : "with a"
+  it.live(`lists a native shell job ${kind} model title`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* shellJobFixture(title)
+      const api = client(fixture.handler)
+      const { id: sessionID } = yield* Effect.promise(() => api.session.create({ location: fixture.location }))
+      const running = yield* fixture.running(sessionID)
+      yield* Effect.promise(() => api.session.prompt({ sessionID, text: "Run the fixture command" }))
+      const id = yield* running
+      const list = (): Effect.Effect<Awaited<ReturnType<typeof api.experimental.job.list>>> =>
+        Effect.promise(() => api.experimental.job.list({ sessionID, kind: "shell" }))
+      expect(yield* fixture.advertised).toMatchObject({
+        required: ["command"],
+        properties: {
+          title: {
+            anyOf: [{ type: "string" }, { type: "null" }],
+            description: expect.stringMatching(/omitted or blank, the command is used as the title/),
+          },
+        },
+      })
+      const command = fixture.input.command
+      const expected = { id, shellID: id, command, title: title == null ? command : "Print fixture output" }
+      expect(yield* list()).toMatchObject([{ ...expected, status: "running" }])
+      const messages = yield* Effect.promise(() => api.message.list({ sessionID }))
+      const inputs = messages.data.flatMap((message) =>
+        message.type === "assistant"
+          ? message.content.flatMap((part) => (part.type === "tool" && part.name === "shell" ? [part.state.input] : []))
+          : [],
+      )
+      expect(inputs).toEqual([fixture.input])
+      yield* fixture.release
+      expect(yield* fixture.completed).toBe(id)
+      expect(yield* list()).toMatchObject([{ ...expected, status: "completed" }])
+      yield* fixture.deliverCompletion
+      expect(yield* list()).toEqual([])
+      const { data } = yield* Effect.promise(() => api.shell.output({ id, location: fixture.location }))
+      expect(data.output).toBe("shell fixture output")
+    }).pipe(Effect.timeout("20 seconds")),
+  )
+}
 
 it.live("lists background jobs by session, kind, and descendants until completion notice clears them", () =>
   Effect.gen(function* () {

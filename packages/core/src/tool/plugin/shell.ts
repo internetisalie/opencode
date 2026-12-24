@@ -71,7 +71,6 @@ const description = (shell?: string, codeMode = false, codeModeTimeout = false, 
     "Prefer dedicated tools over shell commands when possible.",
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
-    // Code Mode has no background parameter, and no timeout without codemode_shell_timeout.
     ...(codeMode
       ? [
           codeModeTimeout
@@ -92,6 +91,9 @@ const withPersistent = <Fields extends Schema.Struct.Fields>(base: Schema.Struct
 const input = (wait: boolean, persistent = false) => {
   const base = Schema.Struct({
     command: Schema.String.annotate({ description: "Shell command string to execute" }),
+    title: Schema.optionalKey(Schema.NullOr(Schema.String)).annotate({
+      description: "Prefer a short, human-readable task title. If omitted or blank, the command is used as the title.",
+    }),
     workdir: Schema.optionalKey(Schema.String).annotate({
       description:
         "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
@@ -105,7 +107,6 @@ const input = (wait: boolean, persistent = false) => {
 }
 
 export const Input = input(false)
-
 const CodeModeInput = Schema.Struct(Struct.omit(Input.fields, ["timeout", "background"]))
 
 const CodeModeTimeoutInput = Schema.Struct({
@@ -311,7 +312,6 @@ const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: Shel
   }
 })
 
-// The job that waits on a command for its call (or its session, once backgrounded).
 const startJob = Effect.fnUntraced(function* (
   jobs: Job.Interface,
   shell: Shell.Interface,
@@ -337,7 +337,7 @@ const startJob = Effect.fnUntraced(function* (
     // CodeMode children share a tool-call ID, but each shell must own its job.
     id: info.id,
     type: name,
-    title: info.command,
+    title: (typeof info.metadata.title === "string" && info.metadata.title) || info.command,
     metadata,
     recovery: {
       kind: "shell",
@@ -579,7 +579,6 @@ export const Plugin = {
         return entry?.listener ? Fiber.interrupt(entry.listener) : Effect.void
       })
 
-    // Spawns the command: everything decided once for the call is in the data it returns.
     const start = (input: StartInput, context: Tool.Context) => {
       const state = flags.current()
       if (state.subagent_join.enabled && context.automation !== undefined && ShellPersistent.isMarked(input))
@@ -594,7 +593,6 @@ export const Plugin = {
       const codeModeTimeout = context.codemode === true && state.codemode_shell_timeout.enabled
       // A foreground or Code Mode timeout of 0 falls back to the default, so it can't block until the command exits.
       const requested = "timeout" in input ? input.timeout : undefined
-      // A persistent shell has no timeout: the before hook below clamps it after plugin hooks run.
       const timeout = codeModeTimeout
         ? Math.min(requested || CODEMODE_TIMEOUT_MS, CODEMODE_MAX_TIMEOUT_MS)
         : stops
@@ -607,6 +605,7 @@ export const Plugin = {
       // The data, as soon as the command exists: an interrupt delivered as start returns would otherwise leave the
       // command running with nothing to wait on or cancel it.
       let data: Data | undefined
+      const title = input.title?.trim()
       // Uninterruptible from spawning to returning the data, so an interrupt cannot orphan a started command.
       return Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
@@ -652,10 +651,10 @@ export const Plugin = {
                 environment: target.environment,
                 timeout,
                 shell: yield* compatibleShell,
-                // The call in the transcript that started the command, so clients can tell whose it is.
                 metadata: {
                   sessionID: context.sessionID,
                   callID: (yield* CodeModeTool.Parent) ?? context.id,
+                  ...(title ? { title } : {}),
                   ...(background ? { background: true } : {}),
                   ...(persistent ? ShellPersistent.marked : {}),
                 },
