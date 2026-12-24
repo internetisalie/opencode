@@ -104,12 +104,10 @@ it.live(
       expect(yield* next).toContain("server.connected")
 
       const received = yield* Effect.forEach(Array.from({ length: Events }), (_, index) =>
-        server.bus
-          .publish(InstallationEvent.UpdateAvailable, { version: `${index}:${"x".repeat(EventBytes)}` })
-          .pipe(
-            Effect.andThen(next),
-            Effect.map((text) => Number(/"version":"(\d+):/.exec(text)?.[1])),
-          ),
+        server.bus.publish(InstallationEvent.UpdateAvailable, { version: `${index}:${"x".repeat(EventBytes)}` }).pipe(
+          Effect.andThen(next),
+          Effect.map((text) => Number(/"version":"(\d+):/.exec(text)?.[1])),
+        ),
       )
       expect(received).toEqual(Array.from({ length: Events }, (_, index) => index))
 
