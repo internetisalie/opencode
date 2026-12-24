@@ -1,313 +1,300 @@
-import fs from "fs/promises"
-import path from "path"
 import { expect } from "bun:test"
+import { Location } from "@opencode/core/location"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { ShellEnvPlugin } from "@opencode/core/plugin/shell-env"
-import { Session } from "@opencode/core/session"
 import { AbsolutePath } from "@opencode/core/schema"
-import { Location } from "@opencode/core/location"
-import { Effect, Logger } from "effect"
-import { testEffect } from "../lib/effect"
+import { Session } from "@opencode/core/session"
+import type { SessionDomain } from "@opencode/plugin/effect/session"
+import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
+import type { SessionMetadata } from "@opencode/schema/session-metadata"
+import { Cause, Effect, Exit, Logger, type Scope } from "effect"
 import { withTempDir } from "../fixture/tmpdir"
+import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
 
 const it = testEffect(PluginTestLayer)
+type ShellEnvironment = ShellCreateBefore["env"]
+type SessionCreation = ReturnType<Session.Interface["create"]>
+type SetupServices = Effect.Services<ReturnType<typeof PluginHost.make>> | Plugin.Service | Scope.Scope
+type Lookup = SessionDomain["get"]
 
-type Env = Record<string, string | undefined>
+interface HookHarness {
+  readonly create: (directory: string, metadata?: SessionMetadata) => SessionCreation
+  readonly shellEnv: (sessionID?: Session.ID, env?: ShellEnvironment) => Effect.Effect<ShellEnvironment>
+}
 
-// A workspace as materialization leaves it: a manifest under .supervisor and the project member's card.
-const workspace = (
-  root: string,
-  project: string,
-  // Replacements for the manifest text and the card text, to build a workspace whose files do not decode.
-  files: { manifest?: string; card?: string } = {},
-) =>
-  Effect.promise(async () => {
-    await fs.mkdir(path.join(root, ".supervisor"), { recursive: true })
-    await fs.mkdir(path.join(root, "base-member"), { recursive: true })
-    await fs.mkdir(path.join(root, "project-member"), { recursive: true })
-    await fs.writeFile(
-      path.join(root, ".supervisor", "manifest.json"),
-      files.manifest ??
-        JSON.stringify({
-          version: 1,
-          members: [
-            { dir: "base-member", role: "base" },
-            { dir: "project-member", role: "project" },
-          ],
-        }),
-    )
-    await fs.writeFile(
-      path.join(root, "project-member", ".loom.yml"),
-      files.card ?? `profile:\n  project: { name: ${project}, repository: ${project} }\n`,
-    )
+interface SetupOptions {
+  readonly platform?: NodeJS.Platform
+  readonly lookup?: (input: Parameters<Lookup>[0], native: Lookup) => ReturnType<Lookup>
+}
+
+const runtime = (sessionID: Session.ID): ShellEnvironment => ({ LOOM_SESSION_ID: sessionID, LOOM_HARNESS: "opencode" })
+const inherited = {
+  PATH: "/bin",
+  LOOM_SERVICE_URL: "https://example.test",
+  LOOM_SESSION_ID: "ambient",
+  LOOM_HARNESS: "ambient",
+  OPENCODE_SESSION_ID: "native",
+}
+
+const setup = (options: SetupOptions = {}): Effect.Effect<HookHarness, never, SetupServices> =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const hooks = yield* PluginHooks.Service
+    const context = yield* PluginHost.make(plugins, "test")
+    const plugin = options.platform === undefined ? ShellEnvPlugin.Plugin : ShellEnvPlugin.make(options.platform)
+    yield* plugin.effect({
+      ...context,
+      session: {
+        ...context.session,
+        get: (input) => options.lookup?.(input, context.session.get) ?? context.session.get(input),
+      },
+    })
+    const create = (directory: string, metadata?: SessionMetadata): SessionCreation =>
+      sessions.create({
+        title: "unrelated.title",
+        location: Location.Ref.make({ directory: AbsolutePath.make(directory) }),
+        metadata,
+      })
+    const shellEnv = (
+      sessionID?: Session.ID,
+      env: ShellEnvironment = { ...inherited },
+    ): Effect.Effect<ShellEnvironment> =>
+      hooks
+        .trigger("shell", "create.before", { command: "true", cwd: ".", timeout: 0, shell: "sh", env, sessionID })
+        .pipe(Effect.map((event) => event.env))
+    return { create, shellEnv }
   })
 
-// What a shell call still gets when the workspace gives no project: the session and the harness.
-const noProject = (sessionID: Session.ID) => ({ LOOM_SESSION_ID: sessionID, LOOM_HARNESS: "opencode" })
-
-const setup = Effect.gen(function* () {
-  const plugins = yield* Plugin.Service
-  const sessions = yield* Session.Service
-  const hooks = yield* PluginHooks.Service
-  const context = yield* PluginHost.make(plugins, "test")
-  yield* ShellEnvPlugin.Plugin.effect(context)
-  const create = (title: string, directory: string) =>
-    sessions.create({ title, location: Location.Ref.make({ directory: AbsolutePath.make(directory) }) })
-  const shellEnv = (sessionID: Session.ID | undefined, env: Env = {}) =>
-    Effect.gen(function* () {
-      const payload = { command: "true", cwd: ".", timeout: 0, shell: "sh", env, ...(sessionID ? { sessionID } : {}) }
-      yield* hooks.trigger("shell", "create.before", payload)
-      return payload.env
-    })
-  return { create, shellEnv }
-})
-
-it.live("a seat session reads its project from the workspace manifest and has no lane", () =>
-  withTempDir((tmp) =>
-    Effect.gen(function* () {
-      const { create, shellEnv } = yield* setup
-      yield* workspace(tmp.path, "loom-delivery")
-      const seat = yield* create("implementer", path.join(tmp.path, "project-member", "subdir"))
-      expect(yield* shellEnv(seat.id)).toEqual({
-        LOOM_PROJECT: "loom-delivery",
-        LOOM_SESSION_ID: seat.id,
-        LOOM_HARNESS: "opencode",
-      })
-    }),
-  ),
-)
-
-it.live("concurrent shell calls in different workspaces each read their own session and project", () =>
-  withTempDir((tmp) =>
-    Effect.gen(function* () {
-      const { create, shellEnv } = yield* setup
-      const first = path.join(tmp.path, "first")
-      const second = path.join(tmp.path, "second")
-      yield* workspace(first, "alpha")
-      yield* workspace(second, "beta")
-      const a = yield* create("seat a", first)
-      const b = yield* create("seat b", second)
-      const results = yield* Effect.all(
-        Array.from({ length: 20 }, (_, index) => shellEnv(index % 2 === 0 ? a.id : b.id)),
-        { concurrency: "unbounded" },
-      )
-      expect(results).toEqual(
-        Array.from({ length: 20 }, (_, index) =>
-          index % 2 === 0
-            ? { LOOM_PROJECT: "alpha", LOOM_SESSION_ID: a.id, LOOM_HARNESS: "opencode" }
-            : { LOOM_PROJECT: "beta", LOOM_SESSION_ID: b.id, LOOM_HARNESS: "opencode" },
-        ),
-      )
-    }),
-  ),
-)
-
-it.live("a session with no manifest and no lane title has no project and no lane", () =>
-  withTempDir((tmp) =>
-    Effect.gen(function* () {
-      const { create, shellEnv } = yield* setup
-      const plain = yield* create("Fix the README.md", tmp.path)
-      // The server's own environment may carry a lane; the session does not inherit it.
-      expect(yield* shellEnv(plain.id, { LOOM_LANE: "loom.other", LOOM_PROJECT: "other", PATH: "/bin" })).toEqual({
-        PATH: "/bin",
-        LOOM_SESSION_ID: plain.id,
-        LOOM_HARNESS: "opencode",
-      })
-    }),
-  ),
-)
-
-it.live("a lane-titled session reads its address and project from the title", () =>
-  withTempDir((tmp) =>
-    Effect.gen(function* () {
-      const { create, shellEnv } = yield* setup
-      yield* workspace(tmp.path, "from-manifest")
-      const lane = yield* create("loom.opencode", tmp.path)
-      expect(yield* shellEnv(lane.id)).toEqual({
-        LOOM_LANE: "loom.opencode",
-        LOOM_PROJECT: "loom",
-        LOOM_SESSION_ID: lane.id,
-        LOOM_HARNESS: "opencode",
-      })
-    }),
-  ),
-)
-
-it.live("a shell call with no session id leaves the environment unchanged", () =>
-  Effect.gen(function* () {
-    const { shellEnv } = yield* setup
-    expect(yield* shellEnv(undefined, { PATH: "/bin", LOOM_LANE: "kept.lane" })).toEqual({
-      PATH: "/bin",
-      LOOM_LANE: "kept.lane",
-    })
-  }),
-)
-
-// The warnings an effect logs, each as the logged values: the message, then its fields.
-const withWarnings = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.gen(function* () {
+function observeWarnings<A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<{ exit: Exit.Exit<A, E>; warnings: readonly unknown[] }, never, R> {
+  return Effect.gen(function* () {
     const warnings: unknown[] = []
-    const value = yield* effect.pipe(
-      Effect.provide(
-        Logger.layer([
-          Logger.make((entry) => {
-            if (entry.logLevel === "Warn") warnings.push(entry.message)
-          }),
-        ]),
-      ),
-    )
-    return { value, warnings }
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") warnings.push(entry.message)
+    })
+    const exit = yield* effect.pipe(Effect.provide(Logger.layer([logger])), Effect.exit)
+    return { exit, warnings }
   })
+}
 
-type Warned = { message: string; file: string; detail: unknown }
-
-// A workspace file the plugin cannot use never stops the shell call: the session and the harness are still set, the
-// session has no project, and one warning names the file and what was wrong with it. `warned` is the whole warning,
-// with `file` relative to the workspace root; undefined where nothing may be logged.
-const unusable = (
-  name: string,
-  files: { manifest?: string; card?: string },
-  warned: Warned | undefined,
-  damage: (root: string) => Promise<void> = async () => {},
-  repair: (root: string) => Promise<void> = async () => {},
-  test: typeof it.live.skip = it.live,
-) =>
-  test(`${name} leaves the shell call running with no project`, () =>
-    withTempDir((tmp) =>
-      Effect.gen(function* () {
-        const { create, shellEnv } = yield* setup
-        yield* workspace(tmp.path, "loom-delivery", files)
-        yield* Effect.promise(() => damage(tmp.path))
-        const seat = yield* create("implementer", path.join(tmp.path, "project-member"))
-        const result = yield* withWarnings(shellEnv(seat.id)).pipe(
-          Effect.ensuring(Effect.promise(() => repair(tmp.path))),
-        )
-        expect(result.value).toEqual(noProject(seat.id))
-        expect(result.warnings).toEqual(
-          warned === undefined
-            ? []
-            : [[warned.message, { file: path.join(tmp.path, warned.file), detail: warned.detail }]],
-        )
-      }),
-    ),
-  )
-
-const MANIFEST = ".supervisor/manifest.json"
-const CARD = "project-member/.loom.yml"
-
-unusable(
-  "a card with a YAML syntax error",
-  { card: "profile:\n  project: { name: x\n  bad: [unclosed\n" },
-  { message: "shell environment could not use a card", file: CARD, detail: expect.stringContaining("YAMLException") },
-)
-unusable(
-  "a card without profile.project.name",
-  { card: "profile:\n  harness: opencode\n" },
-  { message: "shell environment could not use a card", file: CARD, detail: expect.stringContaining("project") },
-)
-unusable(
-  "a manifest that is not JSON",
-  { manifest: "{ not json" },
-  { message: "shell environment could not use a manifest", file: MANIFEST, detail: expect.stringContaining("JSON") },
-)
-unusable(
-  "a manifest whose members are not a list",
-  { manifest: JSON.stringify({ members: "project-member" }) },
-  { message: "shell environment could not use a manifest", file: MANIFEST, detail: expect.stringContaining("members") },
-)
-unusable(
-  "a manifest with two project members",
-  {
-    manifest: JSON.stringify({
-      members: [
-        { dir: "project-member", role: "project" },
-        { dir: "base-member", role: "project" },
-      ],
+it.live("projects a dispatch item and new scalar fields from loom only", () =>
+  withTempDir((tmp) =>
+    Effect.gen(function* () {
+      const { create, shellEnv } = yield* setup()
+      const seat = yield* create(tmp.path, {
+        other: { project: "ignore", onlyHere: true },
+        loom: {
+          lane: "loom.catalog",
+          role: "planner",
+          workspace: "/work/sample",
+          project: "explicit-project",
+          item: { repository: "loom/loom", register: "docs/backlog/catalog", id: "LCT-021" },
+          HTTPServer: { retryCount: 0, dry_run: false, "source-name": "", payload: "$(printf literal)" },
+          ignoredNull: null,
+          ignoredArray: [{ name: "not-object-fields" }],
+          ignoredObject: {},
+          invalidValue: "bad\0value",
+          "invalid.key": { ignored: true },
+          "invalid=key": "no",
+          "": "no",
+          "---": { ignored: true },
+        },
+      })
+      expect(yield* shellEnv(seat.id)).toEqual({
+        ...inherited,
+        ...runtime(seat.id),
+        LOOM_LANE: "loom.catalog",
+        LOOM_ROLE: "planner",
+        LOOM_WORKSPACE: "/work/sample",
+        LOOM_PROJECT: "explicit-project",
+        LOOM_ITEM_REPOSITORY: "loom/loom",
+        LOOM_ITEM_REGISTER: "docs/backlog/catalog",
+        LOOM_ITEM_ID: "LCT-021",
+        LOOM_HTTP_SERVER_RETRY_COUNT: "0",
+        LOOM_HTTP_SERVER_DRY_RUN: "false",
+        LOOM_HTTP_SERVER_SOURCE_NAME: "",
+        LOOM_HTTP_SERVER_PAYLOAD: "$(printf literal)",
+      })
     }),
-  },
-  { message: "shell environment found a manifest without one project member", file: MANIFEST, detail: "2 project members" },
-)
-unusable(
-  "a manifest with no project member",
-  { manifest: JSON.stringify({ members: [{ dir: "base-member", role: "base" }] }) },
-  { message: "shell environment found a manifest without one project member", file: MANIFEST, detail: "0 project members" },
-)
-unusable(
-  "a manifest that cannot be read",
-  {},
-  { message: "shell environment could not read a file", file: MANIFEST, detail: expect.any(String) },
-  async (root) => {
-    await fs.rm(path.join(root, ".supervisor", "manifest.json"))
-    await fs.mkdir(path.join(root, ".supervisor", "manifest.json"))
-  },
-)
-unusable(
-  "a card that cannot be read",
-  {},
-  { message: "shell environment could not read a file", file: CARD, detail: expect.any(String) },
-  async (root) => {
-    await fs.rm(path.join(root, "project-member", ".loom.yml"))
-    await fs.mkdir(path.join(root, "project-member", ".loom.yml"))
-  },
-)
-unusable(
-  "a card that does not exist",
-  {},
-  { message: "shell environment could not read a file", file: CARD, detail: expect.stringContaining("NotFound") },
-  async (root) => {
-    await fs.rm(path.join(root, "project-member", ".loom.yml"))
-  },
+  ),
 )
 
-// Permission modes do not bind root.
-const permissioned = process.getuid?.() === 0 ? it.live.skip : it.live
-unusable(
-  "a manifest the process may not read",
-  {},
-  { message: "shell environment could not read a file", file: MANIFEST, detail: expect.stringContaining("PermissionDenied") },
-  (root) => fs.chmod(path.join(root, ".supervisor", "manifest.json"), 0),
-  (root) => fs.chmod(path.join(root, ".supervisor", "manifest.json"), 0o644),
-  permissioned,
-)
-unusable(
-  "a card the process may not read",
-  {},
-  { message: "shell environment could not read a file", file: CARD, detail: expect.stringContaining("PermissionDenied") },
-  (root) => fs.chmod(path.join(root, "project-member", ".loom.yml"), 0),
-  (root) => fs.chmod(path.join(root, "project-member", ".loom.yml"), 0o644),
-  permissioned,
-)
-// The search for the manifest fails where a directory on the way cannot be searched; the warning names the session's
-// directory, the search's start.
-unusable(
-  "a workspace directory the process may not search",
-  {},
-  { message: "shell environment could not search for a manifest", file: "project-member", detail: expect.stringContaining("PermissionDenied") },
-  (root) => fs.chmod(path.join(root, ".supervisor"), 0),
-  (root) => fs.chmod(path.join(root, ".supervisor"), 0o755),
-  permissioned,
+it.live("projects a chore and a lane lead independently in the same workspace", () =>
+  withTempDir((tmp) =>
+    Effect.gen(function* () {
+      const { create, shellEnv } = yield* setup()
+      const chore = yield* create(tmp.path, {
+        loom: { lane: "sample.catalog", role: "implementer", workspace: "/work/chore", item: null },
+      })
+      const lead = yield* create(tmp.path, { loom: { lane: "other.dashboard", role: "lead" } })
+      const results = yield* Effect.all([shellEnv(chore.id), shellEnv(lead.id)], { concurrency: "unbounded" })
+      expect(results).toEqual([
+        {
+          ...inherited,
+          ...runtime(chore.id),
+          LOOM_LANE: "sample.catalog",
+          LOOM_PROJECT: "sample",
+          LOOM_ROLE: "implementer",
+          LOOM_WORKSPACE: "/work/chore",
+        },
+        { ...inherited, ...runtime(lead.id), LOOM_LANE: "other.dashboard", LOOM_PROJECT: "other", LOOM_ROLE: "lead" },
+      ])
+    }),
+  ),
 )
 
-// A title is a lane address only when the whole title is `<project>.<lane>`.
-for (const title of ["x.y z", "a.b.c", "see x.y"]) {
-  it.live(`the title "${title}" is not a lane address`, () =>
+it.live("keeps runtime fields authoritative over direct and nested spellings", () =>
+  withTempDir((tmp) =>
+    Effect.gen(function* () {
+      const { create, shellEnv } = yield* setup()
+      const direct = yield* create(tmp.path, {
+        loom: {
+          item: { id: "nested" },
+          itemID: "direct",
+          "item-id": "direct-kebab",
+          session: { id: "nested" },
+          sessionID: "camel",
+          SESSION_ID: "snake",
+          "session-id": "kebab",
+          HARNESS: "fake-direct",
+          LOOM_SESSION_ID: "prefixed-id",
+          LOOM_HARNESS: "prefixed-harness",
+        },
+      })
+      const nested = yield* create(tmp.path, { loom: { session: { id: "nested-only" }, harness: "fake-nested-case" } })
+      expect([yield* shellEnv(direct.id), yield* shellEnv(nested.id)]).toEqual([
+        {
+          ...inherited,
+          ...runtime(direct.id),
+          LOOM_ITEM_ID: "direct-kebab",
+          LOOM_LOOM_SESSION_ID: "prefixed-id",
+          LOOM_LOOM_HARNESS: "prefixed-harness",
+        },
+        { ...inherited, ...runtime(nested.id) },
+      ])
+    }),
+  ),
+)
+
+for (const platform of ["win32", "linux"] as const) {
+  it.live(`handles assigned environment case aliases on ${platform}`, () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {
-        const { create, shellEnv } = yield* setup
-        const session = yield* create(title, tmp.path)
-        expect(yield* shellEnv(session.id)).toEqual(noProject(session.id))
+        const { create, shellEnv } = yield* setup({ platform })
+        const seat = yield* create(tmp.path, { loom: { lane: "sample.catalog", item: { id: "LCT-021" } } })
+        const kept = { ...inherited, Path: "/p", loom_service_url: "url", loom_workspace: "ws", LOOM_HARNEß: "keep" }
+        const aliases = {
+          loom_session_id: "ambient-id",
+          LoOm_HaRnEsS: "ambient-harness",
+          loom_project: "ambient-project",
+          loom_item_id: "ambient-item",
+        }
+        expect(yield* shellEnv(seat.id, { ...kept, ...aliases })).toEqual({
+          ...kept,
+          ...(platform === "linux" ? aliases : {}),
+          ...runtime(seat.id),
+          LOOM_PROJECT: "sample",
+          LOOM_LANE: "sample.catalog",
+          LOOM_ITEM_ID: "LCT-021",
+        })
       }),
     ),
   )
 }
 
-it.live("a session id that names no session leaves the shell call running with the session and harness", () =>
+it.live("derives a project only from a valid projected lane, and preserves an explicit empty project", () =>
+  withTempDir((tmp) =>
+    Effect.gen(function* () {
+      const { create, shellEnv } = yield* setup()
+      const ambient = { ...inherited, LOOM_LANE: "ambient.lane" }
+      const cases: { metadata?: SessionMetadata; projected?: Record<string, string> }[] = [
+        {},
+        { metadata: { other: { lane: "other.lane" } } },
+        { metadata: { loom: null } },
+        { metadata: { loom: [{ lane: "array.lane" }] } },
+        { metadata: { loom: "scalar" } },
+        { metadata: { loom: { lane: "too.many.parts" } }, projected: { LOOM_LANE: "too.many.parts" } },
+        { metadata: { loom: { lane: "sample.lane\n" } }, projected: { LOOM_LANE: "sample.lane\n" } },
+        {
+          metadata: { loom: { lane: "sample.lane", project: "" } },
+          projected: { LOOM_LANE: "sample.lane", LOOM_PROJECT: "" },
+        },
+      ]
+      for (const { metadata, projected } of cases) {
+        const seat = yield* create(tmp.path, metadata)
+        expect(yield* shellEnv(seat.id, { ...ambient })).toEqual({ ...ambient, ...projected, ...runtime(seat.id) })
+      }
+    }),
+  ),
+)
+
+it.live("walks deep metadata without recursing or projecting inherited members", () =>
+  withTempDir((tmp) =>
+    Effect.gen(function* () {
+      const depth = 12_000
+      let branch: SessionMetadata = { leaf: "value" }
+      for (let i = 0; i < depth; i++) branch = { step: branch }
+      // Supply the deep JSON at the lookup boundary, independently of the database encoder.
+      const metadata = { loom: { __proto__: { role: "inherited" }, ...branch } }
+      const { create, shellEnv } = yield* setup({
+        lookup: (input, native) => native(input).pipe(Effect.map((session) => ({ ...session, metadata }))),
+      })
+      const seat = yield* create(tmp.path)
+      expect(yield* shellEnv(seat.id)).toEqual({
+        ...inherited,
+        ...runtime(seat.id),
+        [`LOOM_${"STEP_".repeat(depth)}LEAF`]: "value",
+      })
+    }),
+  ),
+)
+
+it.live("leaves no-session calls untouched and warns when the native session is missing", () =>
   Effect.gen(function* () {
-    const { shellEnv } = yield* setup
+    const { shellEnv } = yield* setup()
     const missing = Session.ID.make("ses_missing_shell_env")
-    expect(yield* shellEnv(missing)).toEqual(noProject(missing))
+    expect(yield* observeWarnings(shellEnv())).toEqual({ exit: Exit.succeed(inherited), warnings: [] })
+    expect(yield* observeWarnings(shellEnv(missing))).toEqual({
+      exit: Exit.succeed({ ...inherited, ...runtime(missing) }),
+      warnings: [
+        [
+          "shell environment could not read the session",
+          { sessionID: missing, error: expect.stringContaining("Session.NotFoundError") },
+        ],
+      ],
+    })
+  }),
+)
+
+it.live("warns and keeps the shell runnable when the native lookup defects", () =>
+  Effect.gen(function* () {
+    const { shellEnv } = yield* setup({ lookup: () => Effect.die(new Error("session store read failed")) })
+    const id = Session.ID.make("ses_defect_shell_env")
+    expect(yield* observeWarnings(shellEnv(id))).toEqual({
+      exit: Exit.succeed({ ...inherited, ...runtime(id) }),
+      warnings: [
+        [
+          "shell environment could not read the session",
+          { sessionID: id, error: expect.stringContaining("session store read failed") },
+        ],
+      ],
+    })
+  }),
+)
+
+it.live("preserves lookup interruption even when the cause also records a defect", () =>
+  Effect.gen(function* () {
+    const interruption = Cause.interrupt()
+    const cause = Cause.combine(Cause.die(new Error("interrupted session store read")), interruption)
+    const { shellEnv } = yield* setup({ lookup: () => Effect.failCause(cause) })
+    const env = { ...inherited }
+    const result = yield* observeWarnings(shellEnv(Session.ID.make("ses_interrupted_shell_env"), env))
+    expect(result).toEqual({ exit: Exit.failCause(interruption), warnings: [] })
+    expect(env).toEqual(inherited)
   }),
 )

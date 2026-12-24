@@ -4373,41 +4373,34 @@ describe("ShellTool persistent shells", () => {
 })
 
 describe("ShellTool lane environment", () => {
-  const laneSessionID = Session.ID.make("ses_shell_tool_lane")
-  const command = `printf '%s|%s|%s|%s' "$LOOM_LANE" "$LOOM_PROJECT" "$LOOM_SESSION_ID" "$LOOM_HARNESS"`
+  const command = `printf '%s|' "$LOOM_LANE" "$LOOM_PROJECT" "$LOOM_SESSION_ID" "$LOOM_HARNESS" "$OPENCODE_SESSION_ID" "$LOOM_ITEM_ID"`
   const test = isWindows || !Bun.which("sh") ? it.live.skip : it.live
 
-  test("a shell call reads the session's own address", () =>
+  test("a shell call reads the session metadata without letting it replace runtime identity", () =>
     withTempDir((tmp) => {
       reset()
       return withSession(tmp.path, (registry) =>
         Effect.gen(function* () {
           const hooks = yield* PluginHooks.Service
           const sessions = yield* Session.Service
-          yield* sessions.create({
-            id: laneSessionID,
-            title: "loom.probe",
-            location: Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
+          const seat = yield* sessions.create({
             model: sessionModel,
+            location: Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
+            metadata: {
+              loom: { lane: "sample.catalog", item: { id: "LCT-021" }, session: { id: "nested" }, harness: "fake" },
+            },
           })
-          const run = (id: Session.ID, label: string) =>
-            executeTool(registry, { ...call({ command }, label), sessionID: id }).pipe(
-              Effect.timeout("5 seconds"),
-              Effect.map((result) => result.content),
-            )
-          expect(yield* run(laneSessionID, "before-hook")).toEqual([{ type: "text", text: "|||" }])
           yield* registerToolPlugin(ShellEnvPlugin.Plugin, {
             shell: { hook: (name, callback) => hooks.register("shell", name, callback) },
             session: { get: (input) => sessions.get(input.sessionID) },
           })
-          expect(yield* run(laneSessionID, "lane")).toEqual([
-            { type: "text", text: `loom.probe|loom|${laneSessionID}|opencode` },
+          const result = yield* executeTool(registry, { ...call({ command }, seat.id), sessionID: seat.id })
+          expect(result.content).toEqual([
+            { type: "text", text: `sample.catalog|sample|${seat.id}|opencode|${seat.id}|LCT-021|` },
           ])
-          expect(yield* run(sessionID, "seat")).toEqual([{ type: "text", text: `||${sessionID}|opencode` }])
         }),
       )
-    }),
-  )
+    }))
 })
 
 function evicted(shell: Shell.Interface, id: ID) {
