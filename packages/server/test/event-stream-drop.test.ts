@@ -2,7 +2,7 @@ import { expect } from "bun:test"
 import { NodeHttpServer } from "@effect/platform-node"
 import { Bus } from "@opencode/core/bus"
 import { InstallationEvent } from "@opencode/schema/installation-event"
-import { Context, Deferred, Effect, Layer, Logger } from "effect"
+import { type Cause, Context, Deferred, Effect, Layer, Logger, Queue, Stream } from "effect"
 import { HttpRouter, HttpServer } from "effect/http"
 import { createServer } from "node:http"
 import { connect } from "node:net"
@@ -14,8 +14,9 @@ import { createRoutes } from "../src/routes"
 const authorization = `Basic ${btoa("opencode:secret")}`
 const SilentClient = "silent-client"
 const EventBytes = 1024 * 1024
-// The byte limit, and room for what the kernel and the response take off the queue before the socket stops accepting.
-const Events = EventFeed.SubscriberByteCapacity / EventBytes + 36
+const MostEvents = 4 * (EventFeed.SubscriberByteCapacity / EventBytes)
+const EventPath = `/api/event?types=${InstallationEvent.UpdateAvailable.type}`
+const DropMessage = "Dropped an event stream client that fell behind"
 
 const serve = Effect.gen(function* () {
   const directory = (yield* tmpdirScoped("opencode-event-stream-")).path
@@ -68,55 +69,57 @@ const openSilent = Effect.fnUntraced(function* (base: URL) {
     }
     socket.on("data", onData)
     socket.write(
-      `GET /api/event HTTP/1.1\r\nHost: ${base.host}\r\nAuthorization: ${authorization}\r\nUser-Agent: ${SilentClient}\r\n\r\n`,
+      `GET ${EventPath} HTTP/1.1\r\nHost: ${base.host}\r\nAuthorization: ${authorization}\r\nUser-Agent: ${SilentClient}\r\n\r\n`,
     )
   })
   return { resume: Effect.sync(() => void socket.resume()), closed: Deferred.await(closed) }
 })
 
-/** Opens the event stream and returns an effect that reads up to the end of the next event. */
+/** Opens the event stream and returns an effect that takes its next event. */
 const openReading = Effect.fnUntraced(function* (base: URL) {
-  const response = yield* Effect.promise(() => fetch(new URL("/api/event", base), { headers: { authorization } }))
+  const response = yield* Effect.promise(() => fetch(new URL(EventPath, base), { headers: { authorization } }))
   const body = response.body
   if (!body) return yield* Effect.die(new Error("Event response has no body"))
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  yield* Effect.addFinalizer(() => Effect.promise(() => reader.cancel()))
-  return Effect.promise(async () => {
-    const parts = new Array<string>()
-    while (!parts.slice(-2).join("").endsWith("\n\n")) {
-      const next = await reader.read()
-      if (next.done) throw new Error("The reading client was disconnected")
-      parts.push(decoder.decode(next.value, { stream: true }))
-    }
-    return parts.join("")
-  })
+  const events = yield* Queue.unbounded<string, Error | Cause.Done>()
+  yield* Stream.fromReadableStream({
+    evaluate: () => body,
+    onError: (cause) => new Error("The reading client was disconnected", { cause }),
+  }).pipe(
+    Stream.decodeText(),
+    Stream.splitLines,
+    Stream.filter((line) => line.startsWith("data: ")),
+    Stream.runIntoQueue(events),
+    Effect.forkScoped,
+  )
+  return Queue.take(events)
 })
 
 it.live(
   "closes the connection of a client that stops reading, logs it once, and keeps a reading client",
   () => {
-    const logs = new Array<unknown>()
+    const drops = new Array<unknown>()
+    const logger = Logger.make((entry) => {
+      if (Array.isArray(entry.message) && entry.message[0] === DropMessage) drops.push(entry.message)
+    })
     return Effect.gen(function* () {
       const server = yield* serve
       const silent = yield* openSilent(server.base)
       const next = yield* openReading(server.base)
       expect(yield* next).toContain("server.connected")
 
-      const received = yield* Effect.forEach(Array.from({ length: Events }), (_, index) =>
-        server.bus.publish(InstallationEvent.UpdateAvailable, { version: `${index}:${"x".repeat(EventBytes)}` }).pipe(
-          Effect.andThen(next),
-          Effect.map((text) => Number(/"version":"(\d+):/.exec(text)?.[1])),
-        ),
-      )
-      expect(received).toEqual(Array.from({ length: Events }, (_, index) => index))
+      const received = new Array<number>()
+      const publish = Effect.gen(function* () {
+        const version = `${received.length}:${"x".repeat(EventBytes)}`
+        yield* server.bus.publish(InstallationEvent.UpdateAvailable, { version })
+        received.push(Number(/"version":"(\d+):/.exec(yield* next)?.[1]))
+      })
+      while (drops.length === 0 && received.length < MostEvents) yield* publish
+      yield* publish
+      expect(received).toEqual(Array.from(received, (_, index) => index))
 
-      // The client has still read nothing more.
-      yield* server.silentClosed
-      const drops = logs.filter((message) => JSON.stringify(message).includes(SilentClient))
       expect(drops).toEqual([
         [
-          "Dropped an event stream client that fell behind",
+          DropMessage,
           {
             address: "127.0.0.1",
             userAgent: SilentClient,
@@ -132,10 +135,11 @@ it.live(
       expect(held.bytes).toBeLessThanOrEqual(EventFeed.SubscriberByteCapacity)
       expect(held.bytes).toBeGreaterThan(EventFeed.SubscriberByteCapacity - 2 * EventBytes)
 
+      // The client has still read nothing more.
+      yield* server.silentClosed
       yield* silent.resume
       yield* silent.closed
-    }).pipe(Effect.provide(Logger.layer([Logger.make((entry) => void logs.push(entry.message))])))
+    }).pipe(Effect.provide(Logger.layer([logger])))
   },
-  // Sends the reading client 100 MB over a real socket.
   { timeout: 30_000 },
 )
