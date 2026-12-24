@@ -50,18 +50,19 @@ The Server feed preserves this law:
 
 > A connection has an independent finite lag budget. Exceeding it terminates only that connection while publication and healthy connections continue in order.
 
-Each connection receives a `Queue.dropping` with capacity 4,096 accepted public frames.
+Each connection receives a `Queue.dropping` with capacity 4,096 accepted public frames, and may hold at most 64 MiB of unread frames, counted as UTF-8 bytes.
 
-When an offer returns `false`:
+When a frame would pass either limit:
 
-1. The queue is removed from the active subscriber registry immediately.
-2. The queue is failed with `SubscriberOverflowError`.
-3. The same frame is still offered to every other active queue.
-4. Core publication and the Server observer never suspend on that connection.
+1. The subscriber is removed from the active registry immediately.
+2. The queue is failed with `SubscriberOverflowError`, which names the limit and the events and bytes held.
+3. The queue is shut down, which discards its unread frames. The overflow-causing frame is not accepted.
+4. The client is disconnected. For a request from a Node server, its response is destroyed, which closes the connection even while a write is waiting. Other requests have no socket to close; their stream fails on its next read.
+5. One warning is logged with the client's address and user agent, the limit, and the events and bytes held.
+6. The same frame is still offered to every other active queue.
+7. Core publication and the Server observer never suspend on that connection.
 
-Previously accepted frames drain before the queue failure surfaces. The overflow-causing frame is not accepted by that connection.
-
-Internal Core events, `server.connected`, and heartbeats do not consume the queue capacity.
+Internal Core events, `server.connected`, and heartbeats do not consume the queue or byte capacity.
 
 ## Why Independent Queues
 
@@ -100,17 +101,21 @@ Revisit shared PubSub storage only if measurements after shared encoding show qu
 
 ## Capacity
 
-The migration preserves the existing 4,096-event capacity.
+A connection has two lag limits, and the first one passed drops it:
 
-This is compatibility, not a claim that 4,096 is optimal. It is an event-count lag threshold, not a complete memory bound:
+- 4,096 unread events;
+- 64 MiB of unread frames, which is the limit reached first when they average more than 16 KiB.
 
-- frames vary in size;
-- stream pulls may move batches into HTTP buffers before queue lag reflects them;
+A read takes frames until it holds 64 KiB, so it takes at most 64 KiB plus one frame. Frames count against both limits until they are read. A connection that is still reading is dropped too when events arrive faster than it reads and it passes a limit.
+
+The limits are not a complete memory bound:
+
+- frames already read wait in the response until the socket accepts them;
 - kernel and client buffers are outside Server accounting.
 
 Do not raise capacity merely because frames are encoded once. A larger threshold retains stale clients longer.
 
-Tune capacity separately using observed:
+Tune either limit using observed:
 
 - public event rates and burst sizes;
 - healthy subscriber queue high-water marks;
@@ -118,8 +123,6 @@ Tune capacity separately using observed:
 - overflow and reconnect frequency;
 - retained heap and RSS;
 - downstream drain duration under a stalled reader.
-
-Add a byte budget only if measurements show event count is an inadequate memory safeguard.
 
 ## Feed Lifecycle
 
@@ -137,9 +140,9 @@ When no HTTP subscribers are registered, the observer returns before wire encodi
 
 Each `feed.subscribe` acquisition:
 
-1. Allocates one dropping queue.
+1. Allocates one dropping queue, with a count of its unread bytes and the client's address, user agent and disconnect effect.
 2. Registers it synchronously.
-3. Returns `Stream.fromQueue(queue)`.
+3. Returns a stream whose every pull takes queued frames until it holds 64 KiB, so at most 64 KiB plus one frame, and gives their bytes back.
 4. Removes and shuts down the queue when the request scope closes.
 
 The raw handler acquires and registers the queue before prepending its connection-specific `server.connected` frame:

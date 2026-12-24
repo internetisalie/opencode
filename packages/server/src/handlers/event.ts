@@ -1,7 +1,9 @@
+import { NodeHttpServerRequest } from "@effect/platform-node"
 import { Event } from "@opencode/schema/event"
-import { Effect, Stream } from "effect"
-import { HttpServerResponse } from "effect/http"
+import { Effect, Option, Stream } from "effect"
+import { type HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
+import { IncomingMessage } from "node:http"
 import { Api } from "../api"
 import { EventFeed } from "../event-feed"
 
@@ -11,19 +13,17 @@ export const EventHandler = HttpApiBuilder.group(Api, "server.event", (handlers)
     return handlers.handleRaw("event.subscribe", (ctx) =>
       Effect.gen(function* () {
         const output = Stream.unwrap(
-          feed
-            .subscribe(ctx.query.types)
-            .pipe(
-              Effect.map((subscription) =>
-                Stream.make(
-                  EventFeed.frame({
-                    id: Event.ID.create(),
-                    type: "server.connected",
-                    data: { stream: subscription.id },
-                  }),
-                ).pipe(Stream.concat(subscription.events)),
-              ),
+          feed.subscribe(ctx.query.types, client(ctx.request)).pipe(
+            Effect.map((subscription) =>
+              Stream.make(
+                EventFeed.frame({
+                  id: Event.ID.create(),
+                  type: "server.connected",
+                  data: { stream: subscription.id },
+                }),
+              ).pipe(Stream.concat(subscription.events)),
             ),
+          ),
         )
         const heartbeat = Stream.tick("15 seconds").pipe(Stream.map(() => ": heartbeat\n\n"))
         return HttpServerResponse.stream(
@@ -41,3 +41,15 @@ export const EventHandler = HttpApiBuilder.group(Api, "server.event", (handlers)
     )
   }),
 )
+
+function client(request: HttpServerRequest.HttpServerRequest): EventFeed.Client {
+  return {
+    address: Option.getOrUndefined(request.remoteAddress),
+    userAgent: request.headers["user-agent"],
+    disconnect: Effect.sync(() => {
+      // `toServerResponse` requires a request from a Node server.
+      if (!(NodeHttpServerRequest.toIncomingMessage(request) instanceof IncomingMessage)) return
+      NodeHttpServerRequest.toServerResponse(request).destroy()
+    }),
+  }
+}

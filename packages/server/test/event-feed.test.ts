@@ -24,6 +24,18 @@ const internal = (value: string): Event.Payload<typeof Internal> => ({
   data: { value },
 })
 
+function makeClient() {
+  const client = {
+    address: "127.0.0.1",
+    userAgent: "test",
+    disconnects: 0,
+    disconnect: Effect.sync(() => {
+      client.disconnects += 1
+    }),
+  }
+  return client
+}
+
 function makeSource() {
   let subscriber: Bus.Subscriber | undefined
   return {
@@ -135,6 +147,72 @@ describe("EventFeed", () => {
       expect(Exit.isFailure(result)).toBeTrue()
       if (Exit.isSuccess(result)) return
       expect(Option.getOrUndefined(Exit.findErrorOption(result))).toBeInstanceOf(EventFeed.SubscriberOverflowError)
+    }),
+  )
+
+  it.effect("drops a subscriber at the byte limit, counted as UTF-8, before the event limit", () =>
+    Effect.gen(function* () {
+      const source = makeSource()
+      const client = makeClient()
+      // "é" is one UTF-16 code unit and two UTF-8 bytes.
+      const feed = yield* EventFeed.make(source.observe, { capacity: 10, byteCapacity: 5, encode: () => "é" })
+      const slow = (yield* feed.subscribe(undefined, client)).events
+
+      yield* source.publish(event("one"))
+      yield* source.publish(event("two"))
+      expect(client.disconnects).toBe(0)
+      yield* source.publish(event("three"))
+      expect(client.disconnects).toBe(1)
+
+      const exit = yield* slow.pipe(Stream.runCollect, Effect.exit)
+      expect(Option.getOrUndefined(Exit.findErrorOption(exit))).toEqual(
+        new EventFeed.SubscriberOverflowError({ limit: "bytes", events: 2, bytes: 4 }),
+      )
+    }),
+  )
+
+  it.effect("stops counting the bytes of events that were read", () =>
+    Effect.gen(function* () {
+      const source = makeSource()
+      const client = makeClient()
+      const feed = yield* EventFeed.make(source.observe, { byteCapacity: 15, encode: (event) => event.id })
+      const stream = (yield* feed.subscribe(undefined, client)).events
+
+      // Each round holds 14 bytes, so a round fits only once the bytes of the one before it are given back.
+      const rounds = yield* Effect.forEach(["a", "b", "c"], (round) =>
+        Effect.gen(function* () {
+          yield* source.publish(event(`${round}_1`))
+          yield* source.publish(event(`${round}_2`))
+          return Array.from(yield* stream.pipe(Stream.take(2), Stream.runCollect))
+        }),
+      )
+
+      expect(rounds).toEqual([
+        ["evt_a_1", "evt_a_2"],
+        ["evt_b_1", "evt_b_2"],
+        ["evt_c_1", "evt_c_2"],
+      ])
+      expect(client.disconnects).toBe(0)
+    }),
+  )
+
+  it.effect("releases a dropped subscriber's held events while its stream is still open", () =>
+    Effect.gen(function* () {
+      const source = makeSource()
+      const feed = yield* EventFeed.make(source.observe, { capacity: 2, encode: (event) => event.id })
+      const slow = (yield* feed.subscribe()).events
+
+      yield* Effect.forEach(["one", "two", "three"], (id) => source.publish(event(id)))
+
+      const received = new Array<string>()
+      const exit = yield* slow.pipe(
+        Stream.runForEach((frame) => Effect.sync(() => received.push(frame))),
+        Effect.exit,
+      )
+      expect(received).toEqual([])
+      expect(Option.getOrUndefined(Exit.findErrorOption(exit))).toEqual(
+        new EventFeed.SubscriberOverflowError({ limit: "events", events: 2, bytes: 14 }),
+      )
     }),
   )
 
