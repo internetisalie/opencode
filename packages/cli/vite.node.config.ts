@@ -51,6 +51,9 @@ function runtimeRequirePlugin(): Plugin {
     name: "opencode:runtime-require",
     enforce: "pre",
     transform(code, id) {
+      if (id.replaceAll("\\", "/").endsWith("/fs-native-extensions/binding.js")) {
+        return "module.exports = globalThis.__OPENCODE_FS_NATIVE"
+      }
       if (!id.endsWith("turndown/lib/turndown.es.js")) return
       const transformed = code.replace("    var domino = require('@mixmark-io/domino');", "")
       if (transformed === code) this.error("Failed to rewrite Turndown's Domino require")
@@ -235,6 +238,8 @@ if (__ocIsSea()) {
   }
 }
 process.env.OPENCODE_NODE_ASSETS_DIR = __ocAssetRoot
+if (process.platform !== "win32")
+  globalThis.__OPENCODE_FS_NATIVE = require(__ocPath.join(__ocAssetRoot, ${JSON.stringify(input.target.lockAsset)}))
 process.env.OTUI_ASSET_ROOT = __ocAssetRoot
 process.env.OPENCODE_NODE_PTY_PATH = __ocPath.join(__ocAssetRoot, ${JSON.stringify(input.target.nodePtyEntryAsset)})
 process.env.OPENCODE_PARCEL_WATCHER_PATH = __ocPath.join(__ocAssetRoot, ${JSON.stringify(input.target.parcelWatcherAsset)})

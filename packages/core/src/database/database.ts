@@ -6,7 +6,7 @@ import { Context, Effect, Layer, Schema, Semaphore } from "effect"
 import { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
 import { closeSync, existsSync, openSync } from "node:fs"
-import { chmod, realpath, stat } from "node:fs/promises"
+import { chmod, mkdir, realpath, stat } from "node:fs/promises"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -75,6 +75,8 @@ export class OwnershipError extends Error {
 export const own = Effect.fnUntraced(function* (options: Options | undefined, data: string) {
   const filename = options?.path ?? ":memory:"
   if (filename === ":memory:") return { path: filename }
+  // Direct ServerProcess callers can arrive before Global creates the data home.
+  if (!isAbsolute(filename)) yield* Effect.promise(() => mkdir(data, { recursive: true }))
   const file = isAbsolute(filename) ? filename : join(data, filename)
   yield* Effect.promise(() => restrictToOwner(file))
   const path = yield* Effect.promise(() => realpath(file))

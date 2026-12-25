@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { copyFile, mkdir, readFile, stat } from "node:fs/promises"
+import { createRequire } from "node:module"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { getNodeAssets } from "@opentui/core/node-assets"
@@ -28,6 +29,8 @@ export async function collectNodeAssets(target: NodeTarget) {
   const ripgrep = await resolveRipgrep({ os: target.platform, arch: target.arch })
   const ptyEntry = fileURLToPath(import.meta.resolve(target.nodePtyPackage))
   const ptyRoot = path.resolve(path.dirname(ptyEntry), "..")
+  const core = createRequire(path.resolve(dir, "../core/package.json"))
+  const lockRoot = path.dirname(core.resolve("fs-native-extensions"))
   const assets: NodeAsset[] = [
     ...getNodeAssets({
       platform: target.platform,
@@ -37,6 +40,10 @@ export async function collectNodeAssets(target: NodeTarget) {
     { key: target.parcelWatcherAsset, source: fileURLToPath(import.meta.resolve(target.parcelWatcherPackage)) },
     { key: target.fffAsset, source: fileURLToPath(import.meta.resolve(target.fffPackage)) },
     { key: target.fffFfiAsset, source: fileURLToPath(import.meta.resolve(target.fffFfiPackage)) },
+    {
+      key: target.lockAsset,
+      source: path.join(lockRoot, "prebuilds", `${target.platform}-${target.arch}`, "fs-native-extensions.node"),
+    },
     {
       key: photonWasmAsset,
       source: fileURLToPath(import.meta.resolve(photonWasmAsset)),

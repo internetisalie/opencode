@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chmod, readFile, stat, writeFile } from "node:fs/promises"
+import { chmod, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import path from "path"
 import { Effect, Layer } from "effect"
 import { Database } from "@opencode/core/database/database"
@@ -18,6 +18,14 @@ const openModes = (filename: string) =>
   )
 
 describe.skipIf(process.platform === "win32")("Database file permissions", () => {
+  test("claims a relative database before the data home exists", async () => {
+    await using tmp = await tmpdir()
+    const data = path.join(tmp.path, "fresh", "opencode")
+    const owned = await Effect.runPromise(Effect.scoped(Database.own({ path: "opencode.db" }, data)))
+    expect(owned.path).toBe(await realpath(path.join(data, "opencode.db")))
+    expect(await Bun.file(owned.path).exists()).toBeTrue()
+  })
+
   test("reading the owner sidecar cannot release the server lock to a second process", async () => {
     await using tmp = await tmpdir()
     const file = path.join(tmp.path, "opencode.db")
