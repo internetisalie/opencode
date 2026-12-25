@@ -127,6 +127,7 @@ jobs:
             test/plugin-routes.test.ts \
             test/simple-memory-integration.test.ts \
             test/session-import.test.ts \
+            test/video-restart.test.ts \
             test/event-feed.test.ts \
             test/event-stream-drop.test.ts \
             test/sse-failure.test.ts; do

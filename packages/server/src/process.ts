@@ -4,6 +4,7 @@ import { NodeHttpServer } from "@effect/platform-node"
 import { NodeHttpCompression, NodeStream } from "@effect/platform-node-shared"
 import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
 import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
@@ -227,7 +228,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   }).pipe(
     withoutParentSpan,
     Effect.catchCause((cause) => {
-      if (!lifecycle || Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+      // A competing service must relinquish its registration and listener immediately.
+      if (!lifecycle || Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof Database.OwnershipError)
+        return Effect.failCause(cause)
       return status.fail.pipe(
         Effect.andThen(
           Scope.close(applicationScope, Exit.failCause(cause)).pipe(

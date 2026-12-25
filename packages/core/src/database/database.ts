@@ -1,12 +1,12 @@
 export * as Database from "./database.js"
 
 import { EffectDrizzleSqlite } from "./drizzle.js"
-import { sqliteLayer } from "#sqlite"
+import { resultCode, sqliteLayer } from "#sqlite"
 import { Context, Effect, Layer, Schema, Semaphore } from "effect"
-import type { SqlClient } from "effect/sql"
+import { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
 import { closeSync, existsSync, openSync } from "node:fs"
-import { chmod } from "node:fs/promises"
+import { chmod, realpath, stat } from "node:fs/promises"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -64,7 +64,32 @@ function lockFor(filename: string) {
   return lock
 }
 
-export function layer(options: Options = { path: ":memory:" }) {
+export class OwnershipError extends Error {
+  constructor() {
+    super("Another OpenCode server owns this database. Connect to that server or select a different database.")
+  }
+}
+
+// A dedicated SQLite file holds an OS-backed writer lock for the server scope.
+// Never unlink it: a contender could otherwise lock a new inode beside a live owner.
+// The actual session database remains writable, and a crash releases the lock.
+const own = Effect.fnUntraced(function* (file: string) {
+  const path = yield* Effect.promise(() => realpath(file))
+  const info = yield* Effect.promise(() => stat(path))
+  if (info.nlink > 1 && info.isFile()) {
+    return yield* Effect.die(new Error("OpenCode cannot establish exclusive ownership of a hard-linked database."))
+  }
+  const context = yield* Layer.build(sqliteLayer({ filename: `${path}.owner`, disableWAL: true, busyTimeout: 0 }))
+  const sql = Context.get(context, SqlClient.SqlClient)
+  yield* sql.unsafe("BEGIN IMMEDIATE").pipe(
+    Effect.catch((error) => {
+      const code = resultCode(error.reason.cause)
+      return Effect.die(code !== undefined && (code & 0xff) === 5 ? new OwnershipError() : error)
+    }),
+  )
+})
+
+export function layer(options: Options = { path: ":memory:" }, executionOwner = false) {
   return Layer.unwrap(
     Effect.gen(function* () {
       const provide = (filename: string) =>
@@ -76,6 +101,7 @@ export function layer(options: Options = { path: ":memory:" }) {
       if (filename === ":memory:") return provide(filename)
       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)
       yield* Effect.promise(() => restrictToOwner(file))
+      if (executionOwner) yield* own(file)
       return provide(file)
     }),
   )
@@ -84,10 +110,10 @@ export function layer(options: Options = { path: ":memory:" }) {
 // SQLite creates new sidecars with the database's mode, but does not tighten existing sidecars.
 // Windows relies on the user profile directory's inherited ACLs instead of POSIX modes.
 async function restrictToOwner(filename: string) {
-  if (process.platform === "win32") return
   // Opening and closing an existing database can release another connection's POSIX locks.
   // Create missing files synchronously so another fiber cannot open one before it is restricted.
   if (!existsSync(filename)) closeSync(openSync(filename, "a", 0o600))
+  if (process.platform === "win32") return
   await chmod(filename, 0o600)
   await Promise.all(
     [`${filename}-wal`, `${filename}-shm`].map((file) =>
@@ -109,6 +135,11 @@ export const layerFromClient: Layer.Layer<Service, never, SqlClient.SqlClient | 
 
 export function configured(options?: Options) {
   return makeGlobalNode({ service: Service, layer: layer(options), deps: [Global.node] })
+}
+
+/** File-backed servers must own the database before migrations, recovery or session work. */
+export function server(options?: Options) {
+  return makeGlobalNode({ service: Service, layer: layer(options, true), deps: [Global.node] })
 }
 
 /** `configured`, but over an injected SqlClient layer instead of a filesystem path. */

@@ -15,7 +15,7 @@ import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
 import { VideoGeneration } from "@opencode/core/video-generation"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Effect, Layer, Stream } from "effect"
+import { Context, Effect, Exit, Layer, Stream } from "effect"
 import { HttpServer } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -118,6 +118,14 @@ it.live("resumes a running video job in ServerProcess.start with the route servi
           run: Effect.never,
           background: true,
         })
+        // Recovery would write the output and enqueue a result while the first owner is still live.
+        const duplicate = yield* ServerProcess.start<never, never>({ ...options, port: 0, password: "secret" }).pipe(
+          Effect.scoped,
+          Effect.exit,
+        )
+        expect(Exit.isFailure(duplicate) && String(duplicate.cause)).toContain("Another OpenCode server owns this database")
+        expect(yield* Effect.promise(() => Bun.file(file).exists())).toBeFalse()
+        expect(yield* Effect.promise(() => client.session.inbox.list({ sessionID }))).toEqual([])
         return { sessionID, videoID: started.id }
       }),
     )

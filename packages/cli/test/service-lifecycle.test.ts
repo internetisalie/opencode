@@ -133,6 +133,53 @@ serviceTest(
   120_000,
 )
 
+serviceTest(
+  "one database owner wins across ports, rejects managed startup and releases on crash",
+  async () => {
+    await using home = await serviceHome()
+    const start = () =>
+      Bun.spawn([process.execPath, home.entry, "serve", "--port", "0"], {
+        env: { ...home.env, OPENCODE_PASSWORD: "fixture" },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+    const first = start()
+    const second = start()
+    const loser = await Promise.race([first, second].map(async (child) => ({ child, code: await child.exited })))
+    expect(loser.code).toBe(1)
+    const conflict = "Another OpenCode server owns this database"
+    expect(await new Response(loser.child.stderr).text()).toContain(conflict)
+    const owner = loser.child === first ? second : first
+    const reader = owner.stdout.getReader()
+    const decoder = new TextDecoder()
+    let output = ""
+    const url = await until(async () => {
+      const chunk = await reader.read()
+      if (chunk.done) throw new Error(await new Response(owner.stderr).text())
+      output += decoder.decode(chunk.value)
+      return output.match(/server listening on (\S+)\n/)?.[1]
+    })
+    await expect(cli(home, "api", "get", "/api/info")).rejects.toThrow(conflict)
+    const alias = path.join(home.root, "alias.db")
+    await fs.symlink(home.env.OPENCODE_DB, alias)
+    await expect(
+      cli({ ...home, env: { ...home.env, OPENCODE_DB: alias } }, "serve", "--service", "--port", "0"),
+    ).rejects.toThrow(conflict)
+    expect(await Bun.file(home.registration).exists()).toBeFalse()
+    const response = await fetch(new URL("/api/info", url), {
+      headers: Service.headers({ url, auth: { type: "basic", username: "opencode", password: "fixture" } }),
+    })
+    expect(response.ok).toBeTrue()
+    expect(await response.json()).toMatchObject({ pid: owner.pid })
+    owner.kill("SIGKILL")
+    await owner.exited
+    await ensure(home)
+    await settled(home)
+    await stopped(home)
+  },
+  60_000,
+)
+
 type Home = Awaited<ReturnType<typeof serviceHome>>
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
 
