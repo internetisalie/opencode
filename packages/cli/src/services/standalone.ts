@@ -5,7 +5,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { randomBytes } from "node:crypto"
 import { selfCommand } from "../util/process"
 
-const Ready = Schema.Struct({ url: Schema.String })
+const Ready = Schema.Union([Schema.Struct({ url: Schema.String }), Schema.Struct({ error: Schema.String })])
 const decodeReady = Schema.decodeUnknownPromise(Schema.fromJsonString(Ready))
 
 type Options = {
@@ -48,6 +48,7 @@ const makeEndpoint = Effect.fn("cli.standalone.endpoint")(
     )
     const output = yield* Deferred.await(readyLine)
     const ready = yield* Effect.tryPromise(() => decodeReady(output))
+    if ("error" in ready) return yield* Effect.fail(new Error(ready.error))
     return {
       url: ready.url,
       auth: { type: "basic" as const, username: "opencode", password },

@@ -180,6 +180,30 @@ serviceTest(
   60_000,
 )
 
+serviceTest(
+  "a rejected managed or standalone server leaves the incumbent registered and ready",
+  async () => {
+    await using home = await serviceHome()
+    await ensure(home)
+    const original = await settled(home)
+    const conflict = "Another OpenCode server owns this database"
+    await expect(cli(home, "serve", "--service", "--port", "0")).rejects.toThrow(conflict)
+    const standalone = { ...home, entry: path.join(import.meta.dir, "fixture/standalone-owner.ts") }
+    await expect(cli(standalone)).rejects.toThrow(conflict)
+    const alias = path.join(home.root, "hard.db")
+    await fs.link(home.env.OPENCODE_DB, alias)
+    await expect(
+      cli({ ...home, env: { ...home.env, OPENCODE_DB: alias } }, "serve", "--service", "--port", "0"),
+    ).rejects.toThrow("hard-linked database")
+    await fs.unlink(alias)
+    const after = await steady(home)
+    expect(after.id).toBe(original.id)
+    expect(after.pid).toBe(original.pid)
+    await stopped(home)
+  },
+  60_000,
+)
+
 type Home = Awaited<ReturnType<typeof serviceHome>>
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
 

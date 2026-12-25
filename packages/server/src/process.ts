@@ -1,4 +1,5 @@
 export * as ServerProcess from "./process"
+export { OwnershipError } from "@opencode/core/database/database"
 
 import { NodeHttpServer } from "@effect/platform-node"
 import { NodeHttpCompression, NodeStream } from "@effect/platform-node-shared"
@@ -129,6 +130,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const shutdown = yield* Latch.make()
   const status = yield* Status.make()
   const bound = yield* listen({ hostname, port })
+  // Publishing a registration evicts its previous owner. Claim the database first,
+  // and retain it until after registration cleanup and application teardown.
+  const database = yield* Database.own(options.database, Global.Path.data)
   const localURLs = () => {
     const address = bound.server.address()
     if (address === null || typeof address === "string") return []
@@ -196,6 +200,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
           password,
         },
         urls,
+        [Database.node.replace(Database.configured(database))],
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
@@ -228,9 +233,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   }).pipe(
     withoutParentSpan,
     Effect.catchCause((cause) => {
-      // A competing service must relinquish its registration and listener immediately.
-      if (!lifecycle || Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof Database.OwnershipError)
-        return Effect.failCause(cause)
+      if (!lifecycle || Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
       return status.fail.pipe(
         Effect.andThen(
           Scope.close(applicationScope, Exit.failCause(cause)).pipe(

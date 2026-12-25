@@ -1,7 +1,7 @@
 export * as Database from "./database.js"
 
 import { EffectDrizzleSqlite } from "./drizzle.js"
-import { resultCode, sqliteLayer } from "#sqlite"
+import { resultCode, sqliteLayer, tryOwnerLock } from "#sqlite"
 import { Context, Effect, Layer, Schema, Semaphore } from "effect"
 import { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
@@ -65,20 +65,32 @@ function lockFor(filename: string) {
 }
 
 export class OwnershipError extends Error {
-  constructor() {
-    super("Another OpenCode server owns this database. Connect to that server or select a different database.")
+  constructor(message = "Another OpenCode server owns this database. Connect to that server or select a different database.") {
+    super(message)
   }
 }
 
-// A dedicated SQLite file holds an OS-backed writer lock for the server scope.
-// Never unlink it: a contender could otherwise lock a new inode beside a live owner.
-// The actual session database remains writable, and a crash releases the lock.
-const own = Effect.fnUntraced(function* (file: string) {
+// Keep the sidecar inode in place across restarts. On Unix the lock must belong to the open
+// description: a tool reading and closing the same file releases process-wide POSIX locks.
+export const own = Effect.fnUntraced(function* (options: Options | undefined, data: string) {
+  const filename = options?.path ?? ":memory:"
+  if (filename === ":memory:") return { path: filename }
+  const file = isAbsolute(filename) ? filename : join(data, filename)
+  yield* Effect.promise(() => restrictToOwner(file))
   const path = yield* Effect.promise(() => realpath(file))
   const info = yield* Effect.promise(() => stat(path))
   if (info.nlink > 1 && info.isFile()) {
-    return yield* Effect.die(new Error("OpenCode cannot establish exclusive ownership of a hard-linked database."))
+    return yield* Effect.die(new OwnershipError("OpenCode cannot establish exclusive ownership of a hard-linked database."))
   }
+  if (process.platform !== "win32") {
+    const fd = yield* Effect.acquireRelease(
+      Effect.sync(() => openSync(`${path}.owner`, "a+", 0o600)),
+      (fd) => Effect.sync(() => closeSync(fd)),
+    )
+    if (!(yield* Effect.promise(() => tryOwnerLock(fd)))) return yield* Effect.die(new OwnershipError())
+    return { path }
+  }
+  // Windows SQLite uses handle-based locks.
   const context = yield* Layer.build(sqliteLayer({ filename: `${path}.owner`, disableWAL: true, busyTimeout: 0 }))
   const sql = Context.get(context, SqlClient.SqlClient)
   yield* sql.unsafe("BEGIN IMMEDIATE").pipe(
@@ -87,6 +99,7 @@ const own = Effect.fnUntraced(function* (file: string) {
       return Effect.die(code !== undefined && (code & 0xff) === 5 ? new OwnershipError() : error)
     }),
   )
+  return { path }
 })
 
 export function layer(options: Options = { path: ":memory:" }, executionOwner = false) {
@@ -99,9 +112,9 @@ export function layer(options: Options = { path: ":memory:" }, executionOwner = 
         ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)
+      if (executionOwner) return provide((yield* own(options, (yield* Global.Service).data)).path)
       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)
       yield* Effect.promise(() => restrictToOwner(file))
-      if (executionOwner) yield* own(file)
       return provide(file)
     }),
   )
