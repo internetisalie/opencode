@@ -1,9 +1,11 @@
 export * as ServerProcess from "./process"
+export { OwnershipError } from "@opencode/core/database/database"
 
 import { NodeHttpServer } from "@effect/platform-node"
 import { NodeHttpCompression, NodeStream } from "@effect/platform-node-shared"
 import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
 import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
@@ -128,6 +130,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const shutdown = yield* Latch.make()
   const status = yield* Status.make()
   const bound = yield* listen({ hostname, port })
+  // Publishing a registration evicts its previous owner. Claim the database first,
+  // and retain it until after registration cleanup and application teardown.
+  const database = yield* Database.own(options.database, Global.Path.data)
   const localURLs = () => {
     const address = bound.server.address()
     if (address === null || typeof address === "string") return []
@@ -195,6 +200,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
           password,
         },
         urls,
+        [Database.node.replace(Database.configured(database))],
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )

@@ -92,7 +92,7 @@ jobs:
         run: |
           test -s "$PTY_PLUGIN_PATH"
           test -s "$SIMPLE_MEMORY_PLUGIN_PATH"
-          bun run script/test.ts test/database-migration.test.ts test/plugin/http.test.ts
+          bun run script/test.ts test/database.test.ts test/database-migration.test.ts test/plugin/http.test.ts
           bun run script/test.ts test/plugin/pty-integration.test.ts test/plugin/simple-memory-integration.test.ts
           bun run script/test.ts test/plugin/shell-env.test.ts
           bun run script/test.ts test/tool-shell.test.ts -t 'a shell call reads the session'
@@ -127,6 +127,7 @@ jobs:
             test/plugin-routes.test.ts \
             test/simple-memory-integration.test.ts \
             test/session-import.test.ts \
+            test/video-restart.test.ts \
             test/event-feed.test.ts \
             test/event-stream-drop.test.ts \
             test/sse-failure.test.ts; do

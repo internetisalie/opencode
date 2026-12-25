@@ -20,6 +20,7 @@ export function nodeTarget(platform: string, arch: string) {
     platform: targetPlatform,
     arch: targetArch,
     nodePtyPackage,
+    lockAsset: "fs-native-extensions/fs-native-extensions.node",
     nodePtyEntryAsset: `${nodePtyPackage}/lib/index.js`,
     parcelWatcherPackage,
     parcelWatcherAsset: `${parcelWatcherPackage}/watcher.node`,

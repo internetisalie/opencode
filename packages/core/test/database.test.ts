@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chmod, stat, writeFile } from "node:fs/promises"
+import { chmod, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import path from "path"
 import { Effect, Layer } from "effect"
 import { Database } from "@opencode/core/database/database"
@@ -18,6 +18,44 @@ const openModes = (filename: string) =>
   )
 
 describe.skipIf(process.platform === "win32")("Database file permissions", () => {
+  test("claims a relative database before the data home exists", async () => {
+    await using tmp = await tmpdir()
+    const data = path.join(tmp.path, "fresh", "opencode")
+    const owned = await Effect.runPromise(Effect.scoped(Database.own({ path: "opencode.db" }, data)))
+    expect(owned.path).toBe(await realpath(path.join(data, "opencode.db")))
+    expect(await Bun.file(owned.path).exists()).toBeTrue()
+  })
+
+  test("reading the owner sidecar cannot release the server lock to a second process", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "opencode.db")
+    const probe = `
+      import { Database } from "@opencode/core/database/database"
+      import { Cause, Effect, Exit } from "effect"
+      const result = await Effect.runPromiseExit(Effect.scoped(Database.own({ path: process.argv[1] }, ".")))
+      if (Exit.isFailure(result)) {
+        if (!(Cause.squash(result.cause) instanceof Database.OwnershipError)) throw Cause.squash(result.cause)
+        console.log("conflict")
+      } else console.log("acquired")
+    `
+    const check = async () => {
+      const child = Bun.spawn([process.execPath, "-e", probe, file], { cwd: path.join(import.meta.dir, "..") })
+      const output = await new Response(child.stdout).text()
+      expect(await child.exited).toBe(0)
+      return output.trim()
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* Database.own({ path: file }, ".")
+          yield* Effect.promise(() => readFile(`${file}.owner`))
+          expect(yield* Effect.promise(check)).toBe("conflict")
+        }),
+      ),
+    )
+    expect(await check()).toBe("acquired")
+  }, 30_000)
+
   test("creates the database and sidecars readable only by the owner", async () => {
     await using tmp = await tmpdir()
 

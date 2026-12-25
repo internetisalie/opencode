@@ -226,3 +226,7 @@ export const sqliteLayer = (config: Config): Layer.Layer<SqlClient.SqlClient> =>
 
 // Durable Object SQLite throws a plain Error without SQLite result codes.
 export const resultCode = (_cause: unknown): number | undefined => undefined
+
+export async function tryOwnerLock(_fd: number): Promise<boolean> {
+  throw new Error("workerd sqlite cannot lock a filesystem database")
+}

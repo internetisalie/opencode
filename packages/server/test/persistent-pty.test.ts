@@ -602,7 +602,7 @@ smoke(
 )
 
 smoke(
-  "isolates servers sharing a database and preserves terminals only through explicit restart handoff",
+  "rejects a second database owner, isolates independent servers and preserves terminals through restart handoff",
   () =>
     Effect.gen(function* () {
       const fixture = yield* testDirectory()
@@ -646,7 +646,12 @@ smoke(
         }),
       )
 
-      const independent = yield* ServerProcess.start<never, never>(options)
+      const duplicate = yield* ServerProcess.start<never, never>(options).pipe(Effect.scoped, Effect.exit)
+      expect(Exit.isFailure(duplicate) && String(duplicate.cause)).toContain("Another OpenCode server owns this database")
+      const independent = yield* ServerProcess.start<never, never>({
+        ...options,
+        database: { path: `${fixture.database}.other` },
+      })
       const otherBase = HttpServer.formatAddress(independent.address)
       expect((yield* request(otherBase, "GET", `/api/experimental/session/${sessionID}/terminal`)).data).toEqual([])
       expect((yield* request(otherBase, "GET", `/api/experimental/session/${sessionID}/terminal/read`)).data).toBeNull()

@@ -1,12 +1,12 @@
 export * as Database from "./database.js"
 
 import { EffectDrizzleSqlite } from "./drizzle.js"
-import { sqliteLayer } from "#sqlite"
+import { resultCode, sqliteLayer, tryOwnerLock } from "#sqlite"
 import { Context, Effect, Layer, Schema, Semaphore } from "effect"
-import type { SqlClient } from "effect/sql"
+import { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
 import { closeSync, existsSync, openSync } from "node:fs"
-import { chmod } from "node:fs/promises"
+import { chmod, mkdir, realpath, stat } from "node:fs/promises"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -64,7 +64,47 @@ function lockFor(filename: string) {
   return lock
 }
 
-export function layer(options: Options = { path: ":memory:" }) {
+export class OwnershipError extends Error {
+  constructor(message = "Another OpenCode server owns this database. Connect to that server or select a different database.") {
+    super(message)
+  }
+}
+
+// Keep the sidecar inode in place across restarts. On Unix the lock must belong to the open
+// description: a tool reading and closing the same file releases process-wide POSIX locks.
+export const own = Effect.fnUntraced(function* (options: Options | undefined, data: string) {
+  const filename = options?.path ?? ":memory:"
+  if (filename === ":memory:") return { path: filename }
+  // Direct ServerProcess callers can arrive before Global creates the data home.
+  if (!isAbsolute(filename)) yield* Effect.promise(() => mkdir(data, { recursive: true }))
+  const file = isAbsolute(filename) ? filename : join(data, filename)
+  yield* Effect.promise(() => restrictToOwner(file))
+  const path = yield* Effect.promise(() => realpath(file))
+  const info = yield* Effect.promise(() => stat(path))
+  if (info.nlink > 1 && info.isFile()) {
+    return yield* Effect.die(new OwnershipError("OpenCode cannot establish exclusive ownership of a hard-linked database."))
+  }
+  if (process.platform !== "win32") {
+    const fd = yield* Effect.acquireRelease(
+      Effect.sync(() => openSync(`${path}.owner`, "a+", 0o600)),
+      (fd) => Effect.sync(() => closeSync(fd)),
+    )
+    if (!(yield* Effect.promise(() => tryOwnerLock(fd)))) return yield* Effect.die(new OwnershipError())
+    return { path }
+  }
+  // Windows SQLite uses handle-based locks.
+  const context = yield* Layer.build(sqliteLayer({ filename: `${path}.owner`, disableWAL: true, busyTimeout: 0 }))
+  const sql = Context.get(context, SqlClient.SqlClient)
+  yield* sql.unsafe("BEGIN IMMEDIATE").pipe(
+    Effect.catch((error) => {
+      const code = resultCode(error.reason.cause)
+      return Effect.die(code !== undefined && (code & 0xff) === 5 ? new OwnershipError() : error)
+    }),
+  )
+  return { path }
+})
+
+export function layer(options: Options = { path: ":memory:" }, executionOwner = false) {
   return Layer.unwrap(
     Effect.gen(function* () {
       const provide = (filename: string) =>
@@ -74,6 +114,7 @@ export function layer(options: Options = { path: ":memory:" }) {
         ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)
+      if (executionOwner) return provide((yield* own(options, (yield* Global.Service).data)).path)
       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)
       yield* Effect.promise(() => restrictToOwner(file))
       return provide(file)
@@ -84,10 +125,10 @@ export function layer(options: Options = { path: ":memory:" }) {
 // SQLite creates new sidecars with the database's mode, but does not tighten existing sidecars.
 // Windows relies on the user profile directory's inherited ACLs instead of POSIX modes.
 async function restrictToOwner(filename: string) {
-  if (process.platform === "win32") return
   // Opening and closing an existing database can release another connection's POSIX locks.
   // Create missing files synchronously so another fiber cannot open one before it is restricted.
   if (!existsSync(filename)) closeSync(openSync(filename, "a", 0o600))
+  if (process.platform === "win32") return
   await chmod(filename, 0o600)
   await Promise.all(
     [`${filename}-wal`, `${filename}-shm`].map((file) =>
@@ -109,6 +150,11 @@ export const layerFromClient: Layer.Layer<Service, never, SqlClient.SqlClient | 
 
 export function configured(options?: Options) {
   return makeGlobalNode({ service: Service, layer: layer(options), deps: [Global.node] })
+}
+
+/** File-backed servers must own the database before migrations, recovery or session work. */
+export function server(options?: Options) {
+  return makeGlobalNode({ service: Service, layer: layer(options, true), deps: [Global.node] })
 }
 
 /** `configured`, but over an injected SqlClient layer instead of a filesystem path. */

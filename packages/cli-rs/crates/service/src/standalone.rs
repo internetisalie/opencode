@@ -79,11 +79,25 @@ pub async fn start(command: &[OsString], cwd: &Path, print_logs: bool) -> Result
     let Some(ready) = ready else {
         return Err(Error("Standalone server exited before reporting readiness".to_owned()));
     };
-    server.endpoint.url = serde_json::from_str::<serde_json::Value>(&ready)
-        .ok()
-        .and_then(|value| value.get("url")?.as_str().map(str::to_owned))
-        .ok_or_else(|| Error(format!("Invalid standalone server ready line: {ready}")))?;
+    server.endpoint.url = ready_url(&ready)?;
     Ok(server)
+}
+
+fn ready_url(ready: &str) -> Result<String, Error> {
+    let value = serde_json::from_str::<serde_json::Value>(ready).unwrap_or_default();
+    if let Some(error) = value.get("error").and_then(|error| error.as_str()) {
+        return Err(Error(error.to_owned()));
+    }
+    value
+        .get("url")
+        .and_then(|url| url.as_str().map(str::to_owned))
+        .ok_or_else(|| Error(format!("Invalid standalone server ready line: {ready}")))
+}
+
+#[test]
+fn reports_ownership_conflict_without_stderr() {
+    let line = r#"{"error":"Another OpenCode server owns this database."}"#;
+    assert_eq!(ready_url(line).unwrap_err().0, "Another OpenCode server owns this database.");
 }
 
 impl Server {

@@ -196,7 +196,7 @@ function makeRoutes(
         }),
       ),
     ),
-    Database.node.replace(Database.configured(options.database)),
+    Database.node.replace(Database.server(options.database)),
     WorkspaceConnector.node.replace(Workspace.connectorNode),
     PersistentPty.node.replace(PersistentPty.configured(options.pty)),
     Bus.node.replace(Bus.configured({ persist: options.events?.persist })),
