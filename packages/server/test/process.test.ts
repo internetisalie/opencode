@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { Effect, Exit } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import { createConnection } from "node:net"
 import path from "node:path"
 import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -25,7 +25,7 @@ it.live("claims the database before listening and releases it on a failed bind",
 
     // Managed launches retry in the same scope.
     const busy = yield* Effect.exit(start("second.db", port))
-    expect(Exit.isFailure(busy) && String(busy.cause)).toContain("EADDRINUSE")
+    expect(Exit.isFailure(busy) && Cause.squash(busy.cause)).toMatchObject({ cause: { code: "EADDRINUSE" } })
     const retry = yield* start("second.db", 0)
     expect(retry.address).not.toEqual(owner.address)
   }),
