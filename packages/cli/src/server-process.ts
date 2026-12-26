@@ -175,15 +175,26 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         transform,
         () => remote.urls,
       )
-      const server = yield* launch.pipe(
+      // A competing managed launch can claim the database before it binds and
+      // publishes its registration. Give that election the same bounded wait.
+      const attempt = launch.pipe(
+        Effect.catchDefect((error) =>
+          findIncumbent !== undefined && port !== 0 && error instanceof OwnershipError && error.reason === "contended"
+            ? Effect.fail(error)
+            : Effect.die(error),
+        ),
+      )
+      const server = yield* attempt.pipe(
         Effect.tapCause((cause) => {
           const error = Cause.squash(cause)
           if (options.mode !== "stdio" || !(error instanceof OwnershipError)) return Effect.void
           return Effect.sync(() => console.log(JSON.stringify({ error: error.message })))
         }),
         Effect.catch((error) => {
-          if (findIncumbent === undefined || !addressInUse(error)) return Effect.fail(error)
+          if (findIncumbent === undefined || (!(error instanceof OwnershipError) && !addressInUse(error)))
+            return Effect.fail(error)
           return Effect.gen(function* () {
+            let conflict = error
             const bindTimeout = process.env.OPENCODE_TEST_HOME
               ? Number(process.env.OPENCODE_SERVICE_BIND_TIMEOUT_MS)
               : Number.NaN
@@ -194,9 +205,16 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
               yield* Effect.sleep("100 millis")
               if (Date.now() >= deadline) break
               // Failed binds close their scope; a successful bind may take longer than this window to boot.
-              const server = yield* launch.pipe(Effect.catchIf(addressInUse, () => Effect.void))
+              const server = yield* attempt.pipe(
+                Effect.catch((next) => {
+                  if (!(next instanceof OwnershipError) && !addressInUse(next)) return Effect.fail(next)
+                  conflict = next
+                  return Effect.void
+                }),
+              )
               if (server !== undefined) return server
             }
+            if (conflict instanceof OwnershipError) return yield* Effect.fail(conflict)
             const owner = port === undefined ? undefined : yield* PortOwner.describe(port, hostname)
             const range =
               port === undefined || owner !== undefined ? undefined : yield* PortOwner.reserved(port, hostname)
@@ -207,7 +225,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
                     PortOwner.remedy(owner)
                   : `Managed service port ${port} on ${hostname} is in a range Windows reserves (${range}). ` +
                     "Configure another port with `opencode service set port <port>` and start the service again.",
-                { cause: error },
+                { cause: conflict },
               ),
             )
           })
