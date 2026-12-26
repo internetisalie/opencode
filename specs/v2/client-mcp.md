@@ -79,9 +79,10 @@ describe needs; they do not establish a committed upstream API.
 ## What survives a window
 
 For an existing Actions run, a server-side provider resolves the authorized
-forge, repository, run, attempt and revision. It owns forge-specific parsing
-and evidence checks. OpenCode owns the session anchor, registration and
-authorized snapshot reads. Registering a watch never dispatches a build.
+forge, repository, run, attempt and revision. It parses the forge response
+and validates source-specific evidence. OpenCode makes the final verification
+decision and owns the session anchor, registration and authorized snapshot
+reads. Registering a watch never dispatches a build.
 
 Persist the binding and initial snapshot before acknowledging registration.
 Resolve a retry by caller, session and registration ID before looking up a
@@ -99,13 +100,20 @@ serve changes since the reader's cursor or a fresh snapshot if replay expired.
 Reconcile with the source on startup, reconnect, suspected gaps and periodically
 while monitoring. An OpenCode outage may leave gaps if the source expires its
 history. Show the last successful observation and any gap explicitly.
+If evidence is still missing after the run or MCP task ends, continue
+checking at a reduced frequency while access remains authorized and the
+finished run is retained. Late evidence updates the snapshot without
+reopening the task.
 
 ### Where MCP helps
 
 [Tasks](https://modelcontextprotocol.io/extensions/tasks/overview) can supply
-an optional handle for an external observer. The provider still needs a way
-to find the original registration after a lost reply. The modern protocol
-has no generic lookup by registration key. Keep the local identity independent
+an optional handle for an external observer. Before creating the observer,
+persist an idempotency key for its generation, separate from each caller's
+registration ID. If the creation reply is lost, the provider must support
+lookup or idempotent creation with that same key. Rotate the key when the
+observer retires so a delayed stop cannot target its replacement. The modern
+protocol has no generic lookup by that key. Keep the local identity independent
 of task expiry. Negotiate the protocol revision explicitly: the modern
 `tasks/get` carries terminal results, while the legacy protocol uses a
 separate `tasks/result`. Do not retry an arbitrary tool call to recover a watch.
