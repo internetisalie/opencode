@@ -1,9 +1,35 @@
 import { expect } from "bun:test"
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import { createConnection } from "node:net"
+import path from "node:path"
 import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerProcess } from "../src/process"
+
+it.live("claims the database before listening and releases it on a failed bind", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const start = (name: string, port: number) =>
+      ServerProcess.start<never, never>({
+        hostname: "127.0.0.1",
+        port,
+        password: "secret",
+        database: { path: path.join(dir.path, name) },
+      })
+    const owner = yield* start("first.db", 0)
+    const port = Number(new URL(HttpServer.formatAddress(owner.address)).port)
+    // With both resources occupied, the ownership check must win before any bind attempt.
+    const duplicate = yield* Effect.exit(start("first.db", port))
+    expect(Exit.isFailure(duplicate) && String(duplicate.cause)).toContain("Another OpenCode server owns this database")
+
+    // Managed launches retry in the same scope.
+    const busy = yield* Effect.exit(start("second.db", port))
+    expect(Exit.isFailure(busy) && Cause.squash(busy.cause)).toMatchObject({ cause: { code: "EADDRINUSE" } })
+    const retry = yield* start("second.db", 0)
+    expect(retry.address).not.toEqual(owner.address)
+  }),
+)
 
 it.live("authenticates API requests behind the frontend transform while allowing browser preflight", () =>
   Effect.gen(function* () {

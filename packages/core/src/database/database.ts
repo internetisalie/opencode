@@ -65,8 +65,15 @@ function lockFor(filename: string) {
 }
 
 export class OwnershipError extends Error {
-  constructor(message = "Another OpenCode server owns this database. Connect to that server or select a different database.") {
-    super(message)
+  readonly reason: "contended" | "hardlink"
+
+  constructor(reason: "contended" | "hardlink" = "contended") {
+    super(
+      reason === "hardlink"
+        ? "OpenCode cannot establish exclusive ownership of a hard-linked database."
+        : "Another OpenCode server owns this database. Connect to that server or select a different database.",
+    )
+    this.reason = reason
   }
 }
 
@@ -82,7 +89,7 @@ export const own = Effect.fnUntraced(function* (options: Options | undefined, da
   const path = yield* Effect.promise(() => realpath(file))
   const info = yield* Effect.promise(() => stat(path))
   if (info.nlink > 1 && info.isFile()) {
-    return yield* Effect.die(new OwnershipError("OpenCode cannot establish exclusive ownership of a hard-linked database."))
+    return yield* Effect.die(new OwnershipError("hardlink"))
   }
   if (process.platform !== "win32") {
     const fd = yield* Effect.acquireRelease(

@@ -123,6 +123,7 @@ jobs:
         working-directory: packages/server
         run: |
           for test in \
+            test/process.test.ts \
             test/project-directory.test.ts \
             test/plugin-routes.test.ts \
             test/simple-memory-integration.test.ts \
