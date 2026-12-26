@@ -129,10 +129,18 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const port = Option.fromNullishOr(options.port)
   const shutdown = yield* Latch.make()
   const status = yield* Status.make()
-  const bound = yield* listen({ hostname, port })
-  // Publishing a registration evicts its previous owner. Claim the database first,
-  // and retain it until after registration cleanup and application teardown.
-  const database = yield* Database.own(options.database, Global.Path.data)
+  // Awaiting filesystem work between listen and serve can strand early HTTP requests.
+  // Claim ownership first and hold it through registration cleanup and listener shutdown.
+  const parentScope = yield* Scope.Scope
+  const ownership = yield* Scope.fork(parentScope)
+  const database = yield* Database.own(options.database, Global.Path.data).pipe(
+    Effect.provideService(Scope.Scope, ownership),
+    Effect.onError((cause) => Scope.close(ownership, Exit.failCause(cause))),
+  )
+  const bound = yield* listen({ hostname, port }).pipe(
+    // The managed service retries a busy port in the same parent scope.
+    Effect.onError((cause) => Scope.close(ownership, Exit.failCause(cause))),
+  )
   const localURLs = () => {
     const address = bound.server.address()
     if (address === null || typeof address === "string") return []
@@ -181,7 +189,6 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       Effect.uninterruptible,
     )
 
-  const parentScope = yield* Scope.Scope
   const applicationScope = yield* Scope.fork(parentScope)
   yield* Effect.addFinalizer(() =>
     status.beginStopping.pipe(
