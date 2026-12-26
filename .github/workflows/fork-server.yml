@@ -185,7 +185,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/packages/server"
           timeout --signal=TERM --kill-after=5s 180s bun test test/persistent-pty.test.ts test/passive-pty-observation.test.ts
 
-      - name: Build the Linux server binary
+      - name: Build the shared Linux CLI and stage the host asset
         working-directory: packages/cli
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -194,13 +194,28 @@ jobs:
             export OPENCODE_VERSION="$(node -p "require('./package.json').version")-internetisalie.${GITHUB_SHA:0:12}"
           fi
           export OPENCODE_CHANNEL=internetisalie-v2
-          OPENCODE_TARGET=linux-x64-baseline bun run script/build.ts --skip-install --skip-web-ui --skip-ripgrep
+          OPENCODE_TARGET=linux-x64-baseline bun run script/build.ts --skip-install --skip-web-ui
+          mkdir -p "$RUNNER_TEMP/opencode-host"
+          install dist/cli-linux-x64-baseline/bin/opencode "$RUNNER_TEMP/opencode-host/opencode-linux-x64-baseline"
+          cd "$RUNNER_TEMP/opencode-host"
+          test "$(NO_COLOR=1 ./opencode-linux-x64-baseline --version)" = "opencode v$OPENCODE_VERSION"
 
       - name: Smoke test the server image
         run: |
           docker build -f packages/cli/Dockerfile.server -t opencode-fork-server:smoke packages/cli
           docker run --rm --entrypoint /usr/local/bin/opencode opencode-fork-server:smoke --version
           docker run --rm --entrypoint /bin/bash opencode-fork-server:smoke -c 'ldd --version && git --version && rg --version'
+
+      - name: Verify the image and host CLIs are byte-identical
+        working-directory: ${{ runner.temp }}/opencode-host
+        run: |
+          container=$(docker create opencode-fork-server:smoke)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/local/bin/opencode" "$RUNNER_TEMP/opencode-from-image"
+          sha256sum opencode-linux-x64-baseline > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum "$RUNNER_TEMP/opencode-from-image"
+          cmp opencode-linux-x64-baseline "$RUNNER_TEMP/opencode-from-image"
 
       - name: Save the tested binary for the image job
         if: github.event_name == 'push'
@@ -210,21 +225,6 @@ jobs:
           path: packages/cli/dist/cli-linux-x64-baseline
           if-no-files-found: error
           retention-days: 1
-
-      - name: Build the Linux host release asset
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        working-directory: packages/cli
-        env:
-          OPENCODE_CHANNEL: internetisalie-v2
-          OPENCODE_TARGET: linux-x64-baseline
-        run: |
-          export OPENCODE_VERSION="${GITHUB_REF_NAME#v}"
-          bun run script/build.ts --skip-install --skip-web-ui --outdir=dist-host
-          mkdir -p "$RUNNER_TEMP/opencode-host"
-          install dist-host/cli-linux-x64-baseline/bin/opencode "$RUNNER_TEMP/opencode-host/opencode-linux-x64-baseline"
-          cd "$RUNNER_TEMP/opencode-host"
-          test "$(NO_COLOR=1 ./opencode-linux-x64-baseline --version)" = "opencode v$OPENCODE_VERSION"
-          sha256sum opencode-linux-x64-baseline > SHA256SUMS
 
       - name: Save the tested host assets for the release job
         if: github.event_name == 'push' && github.ref_type == 'tag'
