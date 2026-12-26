@@ -1,10 +1,11 @@
 # OpenCode fork release
 
-Immediately after the `publish-release` job in
-`.github/workflows/fork-server.yml#jobs` publishes a numbered release from
-`internetisalie-v2`, open the OpenChamber pin PR. The release pair is ready for
-stack qualification once the corresponding OpenChamber release bundles that
-exact OpenCode CLI.
+The person cutting the OpenCode release opens the OpenChamber pin PR with
+their own GitHub login immediately after the `publish-release` job in
+`.github/workflows/fork-server.yml#jobs` publishes the numbered release from
+`internetisalie-v2`. Opening the PR completes the OpenCode release step.
+Stack qualification requires the published OpenChamber release that bundles
+that exact OpenCode CLI.
 
 1. Confirm the new tag is the newest published stable numbered OpenCode fork
    release (`v2.X.Y-internetisalie.N`, with a positive `N` and no PoC suffix).
@@ -24,16 +25,21 @@ exact OpenCode CLI.
      OpenCode tag. Refresh any overrides affected by changes to OpenCode's
      `bun.lock`.
 3. Wait for normal OpenChamber PR CI, including the fork PR, server image and
-   Nix checks. After merge and green trunk CI, recheck the newest stable
-   OpenCode tag. Before tagging the merge, run the shared
-   `openchamber/scripts/check-fork-release.mjs#checkForkReleaseTag` with the
-   proposed OpenChamber tag (`node scripts/check-fork-release.mjs "$tag"` from
-   the OpenChamber root). The Linux tarball and server image workflows run
-   the same check on the tag. It rejects invalid release tags, nonstable pins
-   for stable tags, invalid checksum values and disagreeing pins. Hold the
-   release if the pin is stale, the image or GNU binary cannot be verified, or
-   the check fails. Correct stale or inconsistent pins through a PR and verify
-   again before tagging.
+   Nix checks. After merge and green trunk CI, run the shared
+   `openchamber/scripts/check-fork-release.mjs#checkForkReleaseTag` from the
+   OpenChamber root with Node.js 24.14.0, as in CI. Set `tag` to the proposed
+   OpenChamber tag and run:
+
+   ```sh
+   node scripts/check-fork-release.mjs "$tag"
+   ```
+
+   The Linux tarball and server image workflows run the same check on the tag.
+   For a stable OpenChamber tag, it checks that the pins agree, the SHA-256 pin
+   is valid, and the pinned OpenCode tag matches the newest published stable
+   numbered OpenCode v2 fork release. If it cannot verify that release, it
+   fails. Tag only after the check passes. Correct stale or inconsistent pins
+   through a PR, or retry the check if verification was unavailable.
 4. Tag the merged OpenChamber commit with its own next stable numbered fork tag
    (`vX.Y.Z-internetisalie.N`, based on the OpenChamber application version).
    After the image and Linux tarball are published, extract the tarball on
