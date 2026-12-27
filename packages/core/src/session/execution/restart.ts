@@ -94,6 +94,11 @@ export interface Interface {
    * the resume path leaves the same orphaned claim for the next boot.
    */
   readonly resumeSuspendedSessions: Effect.Effect<void>
+  /**
+   * The shell part of the sweep, for a server that owns its database but resumes no Sessions: watches the commands
+   * that are still known again and reports the others as lost.
+   */
+  readonly recoverShellJobs: Effect.Effect<void>
 }
 
 /**
@@ -872,7 +877,11 @@ export const layer = (options?: Options) =>
           shell && Schema.is(ID)(recovery.shellID)
             ? yield* shell.get(recovery.shellID).pipe(Effect.option)
             : Option.none()
-        if (!shell || Option.isNone(info)) return yield* recoverToolJob(background, recovery)
+        if (!shell || Option.isNone(info)) {
+          // No live job runs this, so cancelling only settles the stored record and tells clients.
+          yield* jobs.cancel(background.id)
+          return yield* recoverToolJob(background, recovery)
+        }
         reattached.add(info.value.id)
         yield* ShellTool.reattach({
           shell,
@@ -1080,6 +1089,28 @@ export const layer = (options?: Options) =>
       }
 
       return Service.of({
+        recoverShellJobs: Effect.gen(function* () {
+          yield* Effect.forEach(
+            yield* jobs.pendingBackground,
+            Effect.fnUntraced(
+              function* (background) {
+                const recovery = background.recovery
+                if (recovery.kind !== "shell" || (yield* jobs.get(background.id))?.status === "running") return
+                yield* recoverShellJob(background, recovery, sessions, new Set())
+              },
+              // One bad row must not leave the others running for ever.
+              (effect, background) =>
+                effect.pipe(
+                  Effect.catchCause((cause) =>
+                    Cause.hasInterruptsOnly(cause)
+                      ? Effect.failCause(cause)
+                      : Effect.logWarning("failed to recover a shell job", { jobID: background.id, cause }),
+                  ),
+                ),
+            ),
+            { discard: true },
+          )
+        }),
         resumeSuspendedSessions: Effect.gen(function* () {
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground

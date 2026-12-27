@@ -896,8 +896,10 @@ export const Plugin = {
         yield* shell.release(data.shellID).pipe(Effect.ignore)
         if (data.automation) return yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
         // The job is the shell's ID. Without it here, as after a resume in another process, stop the shell itself.
-        const job = yield* jobs.cancel(data.shellID).pipe(Effect.orElseSucceed(() => undefined))
-        if (job === undefined) yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
+        yield* jobs.cancel(data.shellID).pipe(Effect.ignore)
+        // Without a live job, nothing else stops a command taken over from an earlier process.
+        if ((yield* jobs.get(data.shellID)) === undefined)
+          yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
       })
 
     // The JSON a durable call saves; a resumed one is checked before it is trusted.

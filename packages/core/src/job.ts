@@ -212,7 +212,10 @@ export interface Interface {
   readonly block: (input: BlockInput) => Effect.Effect<BlockResult | undefined>
   readonly background: (id: string) => Effect.Effect<Info | undefined>
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
-  /** With `quiet`, no completion notice follows and the job's outbox row is removed. */
+  /**
+   * With `quiet`, no completion notice follows and the job's outbox row is removed. A stored job that an earlier
+   * process left running is settled as cancelled.
+   */
   readonly cancel: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
@@ -700,6 +703,30 @@ export const make = Effect.gen(function* () {
     return result.map((item) => item.info)
   })
 
+  // A running row with no live job was left by an earlier process: nothing runs it, so cancelling only settles it.
+  const cancelStored = Effect.fnUntraced(function* (id: string, quiet: boolean, completed_at: number) {
+    const row = yield* db
+      .update(JobTable)
+      .set({ status: "cancelled", time_updated: completed_at })
+      .where(and(eq(JobTable.id, id), eq(JobTable.status, "running")))
+      .returning()
+      .get()
+      .pipe(Effect.orDie)
+    if (!row) return {}
+    if (quiet) yield* deleteBackgroundRow(row.notification_id)
+    const info: Info = {
+      id,
+      type: row.kind,
+      title: row.title ?? undefined,
+      status: "cancelled",
+      started_at: row.time_created,
+      completed_at,
+      notificationID: row.notification_id,
+      ...(quiet ? { quiet: true as const } : {}),
+    }
+    return { info, listed: listed(info, row.recovery), cancelled: true }
+  })
+
   // "caller" saves a cancelled outbox row for its notice, "quiet" leaves no row and no entry because the caller
   // reports the cancel itself, and "teardown" (cancelSession) only stops the work.
   // Uninterruptible: once the entry says cancelled, the rest must run, or waiters hang and the work keeps going.
@@ -710,7 +737,7 @@ export const make = Effect.gen(function* () {
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
-        if (!job) return [{}, jobs]
+        if (!job) return [mode === "teardown" ? {} : yield* cancelStored(id, quiet, completed_at), jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job), generation: job.scope }, jobs]
         // Settling work is already reporting its outcome, so a quiet cancel can't keep it from notifying.
         if (quiet && job.settling) return [{ info: snapshot(job) }, jobs]
@@ -747,7 +774,7 @@ export const make = Effect.gen(function* () {
     // A failing hook must not keep the job from settling.
     if (result.cancel) yield* Effect.ignoreCause(result.cancel)
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
-    if (result.done) yield* updated(result.listed)
+    yield* updated(result.listed)
     if (result.scope) yield* Scope.close(result.scope, Exit.void)
     if (result.generation) yield* consume(id, result.generation)
     // Resolve acknowledgement only after closing the scope so active work is interrupted, not completed.

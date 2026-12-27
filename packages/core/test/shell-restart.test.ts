@@ -380,6 +380,57 @@ describe("shell commands across a graceful restart", () => {
       yield* restartedJobs.cancel(shellID, { quiet: true })
     }))
 
+  it.live("recovering shell jobs keeps a command that still runs and settles one that is gone", () =>
+    Effect.gen(function* () {
+      const { daemon, project, server } = yield* world
+      const first = yield* Scope.make()
+      const one = yield* server(first, "subagent_join")
+      const session = yield* Context.get(one, Session.Service).create({
+        location: { directory: AbsolutePath.make(project) },
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: Model.ID.make("restart"), providerID: Provider.ID.make("test") }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      const shellTool = yield* Tool.Service.use((tools) => tools.list()).pipe(
+        Effect.provide(services),
+        Effect.map((tools) => tools.find((tool) => tool.id === "shell")!),
+      )
+      const data = yield* durablePhases(shellTool.execute)!.start(
+        { command: idleCommand, persistent: true },
+        {
+          sessionID: session.id,
+          agent: toolIdentity.agent,
+          messageID: toolIdentity.messageID,
+          id: CallID.make("call-recover-shell"),
+          progress: () => Effect.void,
+          tool: noToolCalls,
+        },
+      )
+      const shellID = String((data as { shellID: string }).shellID)
+      yield* Context.get(one, Job.Service).start({
+        id: "sh_gone",
+        type: "shell",
+        recovery: { kind: "shell", sessionID: session.id, shellID: "sh_gone", command: "sleep 60" },
+        run: Effect.never,
+        background: true,
+      })
+      expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+      yield* Scope.close(first, Exit.void)
+
+      const second = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+      const two = yield* server(second, "subagent_join")
+      yield* Context.get(two, SessionRestart.Service).recoverShellJobs
+      const jobs = Context.get(two, Job.Service)
+
+      expect(yield* jobs.backgroundJobs).toMatchObject([{ id: shellID, status: "running" }])
+      expect((yield* jobs.get(shellID))?.status).toBe("running")
+      expect(daemon.ops).not.toContain("signal")
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+
   it.live("reattaches a persistent shell through reconnect with a fresh Job.Service instead of orphaning it", () =>
     Effect.gen(function* () {
       const { daemon, project, server } = yield* world

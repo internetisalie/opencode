@@ -871,6 +871,43 @@ describe("Job", () => {
     }),
   )
 
+  it.live("settles and publishes a stored job that no live job runs when it is cancelled", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const seen: Array<JobSchema.Info> = []
+      yield* bus.subscribe(JobSchema.Event.Updated).pipe(
+        Stream.runForEach((event) => Effect.sync(() => void seen.push(event.data.info))),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const sessionID = SessionSchema.ID.make("ses_orphan")
+      const notificationID = SessionMessage.ID.create()
+      // The row an earlier process left: its registry is gone.
+      yield* db
+        .insert(JobTable)
+        .values({
+          notification_id: notificationID,
+          id: "sh_orphan",
+          session_id: sessionID,
+          kind: "shell",
+          title: "sleep 60",
+          status: "running",
+          recovery: { kind: "shell", sessionID, shellID: "sh_orphan", command: "sleep 60" },
+          time_created: 1,
+          time_updated: 1,
+        })
+        .run()
+
+      expect((yield* jobs.cancel("sh_orphan"))?.status).toBe("cancelled")
+
+      expect(yield* jobs.backgroundJobs).toMatchObject([{ id: "sh_orphan", status: "cancelled" }])
+      yield* Effect.yieldNow
+      expect(seen).toMatchObject([{ id: "sh_orphan", status: "cancelled", time: { started: 1 } }])
+      expect(yield* jobs.cancel("sh_orphan")).toBeUndefined()
+    }),
+  )
+
   it.live("persists a background marker before forking background work", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service
