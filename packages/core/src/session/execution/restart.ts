@@ -869,13 +869,12 @@ export const layer = (options?: Options) =>
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "shell" }>,
         quiet: boolean | undefined,
-        cleanup?: Effect.Effect<void>,
       ): Effect.fn.Return<Job.Info | undefined> {
         const listed = (yield* jobs.backgroundJobs).find((item) => item.id === background.id)
         if (!listed) return undefined
-        if (cleanup) yield* cleanup
-        if (!quiet) yield* recoverToolJob(background, recovery)
-        else yield* jobs.completeBackground(background.notificationID)
+        if (!quiet) {
+          if (!(yield* recoverToolJob(background, recovery))) return undefined
+        } else yield* jobs.completeBackground(background.notificationID)
         const completed_at = yield* Clock.currentTimeMillis
         yield* bus.publish(Event.Updated, {
           info: { ...listed, status: "cancelled", time: { ...listed.time, completed: completed_at } },
@@ -924,9 +923,11 @@ export const layer = (options?: Options) =>
           notificationID: background.notificationID,
         })
         if ((yield* jobs.get(background.id)) !== undefined) return undefined
-        // `reattach` skips a shell ID it already recorded for this registry, even when no job entry remains. Settle the
-        // still-running row here with its one notice instead of leaving it unwatched.
-        return yield* settleLostShell(background, recovery, quiet, stopAndReleaseShell(shell, info.value.id))
+        // `reattach` skips a shell ID it already recorded for this registry. Leave a running command to that watcher or
+        // the next start; only a shell that no longer runs is settled as lost here.
+        const current = yield* shell.get(info.value.id).pipe(Effect.option)
+        if (Option.isSome(current) && current.value.status === "running") return undefined
+        return yield* settleLostShell(background, recovery, quiet)
       })
 
       // A sweep holds this from before it reads the stored rows until every job it recovered is registered here or
