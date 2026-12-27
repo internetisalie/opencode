@@ -61,9 +61,11 @@ it.live("an unmanaged server settles a shell job whose command died with the las
       baseUrl: HttpServer.formatAddress(server.address),
       headers: { authorization: `Basic ${btoa("opencode:secret")}` },
     })
+    // Recovery runs beside the server, so poll until a deadline and let the assertion report what is left.
+    const deadline = Date.now() + 3_000
     const jobs = yield* Effect.promise(() => api.experimental.job.list({ sessionID })).pipe(
-      Effect.tap(() => Effect.sleep(10)),
-      Effect.repeat({ until: (listed) => listed.length === 0, times: 500 }),
+      Effect.tap(() => Effect.sleep("10 millis")),
+      Effect.repeat({ until: (listed) => listed.length === 0 || Date.now() > deadline }),
     )
 
     expect(jobs).toEqual([])

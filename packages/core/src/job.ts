@@ -213,10 +213,19 @@ export interface Interface {
   readonly background: (id: string) => Effect.Effect<Info | undefined>
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
   /**
-   * With `quiet`, no completion notice follows and the job's outbox row is removed. A stored job that an earlier
-   * process left running is settled as cancelled.
+   * With `quiet`, no completion notice follows and the job's outbox row is removed. A job with no entry in this process
+   * goes to the `onStoredCancel` handler, since an earlier process may have stored it as running.
    */
   readonly cancel: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
+  /**
+   * `cancel` without the `onStoredCancel` handler, for use by the handler and the restart sweep. A stored running job
+   * with no entry is settled as cancelled and published.
+   */
+  readonly cancelUnrecovered: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
+  /** Registers what `cancel` runs instead for a job with no entry in this process. */
+  readonly onStoredCancel: (
+    handler: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>,
+  ) => Effect.Effect<void>
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
@@ -349,6 +358,7 @@ export const make = Effect.gen(function* () {
   }
   const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
   const settledListeners = new Set<(info: Info) => Effect.Effect<void>>()
+  let storedCancel: Parameters<Interface["onStoredCancel"]>[0] | undefined
 
   // Clients follow listed jobs through this instead of polling the list.
   const updated = (listed: JobInfo | undefined) =>
@@ -703,7 +713,8 @@ export const make = Effect.gen(function* () {
     return result.map((item) => item.info)
   })
 
-  // A running row with no live job was left by an earlier process: nothing runs it, so cancelling only settles it.
+  // A running row with no live job was left by an earlier process. This only settles the record: a command that
+  // outlived that process has to be watched again first, which is the `onStoredCancel` handler's work.
   const cancelStored = Effect.fnUntraced(function* (id: string, quiet: boolean, completed_at: number) {
     const row = yield* db
       .update(JobTable)
@@ -737,7 +748,7 @@ export const make = Effect.gen(function* () {
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
-        if (!job) return [mode === "teardown" ? {} : yield* cancelStored(id, quiet, completed_at), jobs]
+        if (!job) return [yield* cancelStored(id, quiet, completed_at), jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job), generation: job.scope }, jobs]
         // Settling work is already reporting its outcome, so a quiet cancel can't keep it from notifying.
         if (quiet && job.settling) return [{ info: snapshot(job) }, jobs]
@@ -809,9 +820,19 @@ export const make = Effect.gen(function* () {
     return result.info
   }, Effect.uninterruptible)
 
-  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")((id, options) =>
+  const cancelUnrecovered: Interface["cancelUnrecovered"] = Effect.fn("Job.cancelUnrecovered")((id, options) =>
     cancelInternal(id, options?.quiet ? "quiet" : "caller"),
   )
+
+  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")(function* (id, options) {
+    if (storedCancel && (yield* get(id)) === undefined) return yield* storedCancel(id, options)
+    return yield* cancelUnrecovered(id, options)
+  })
+
+  const onStoredCancel: Interface["onStoredCancel"] = (handler) =>
+    Effect.sync(() => {
+      storedCancel = handler
+    })
 
   const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID, options) {
     const ids = [...(yield* SynchronizedRef.get(state.jobs)).values()]
@@ -1142,6 +1163,8 @@ export const make = Effect.gen(function* () {
     background,
     backgroundAll,
     cancel,
+    cancelUnrecovered,
+    onStoredCancel,
     cancelSession,
     pendingBackground,
     runningBackground,
