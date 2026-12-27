@@ -3,17 +3,21 @@
 import { describe, expect } from "bun:test"
 import path from "path"
 import { eq } from "drizzle-orm"
-import { Context, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
+import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
+import { CodeModeTool } from "@opencode/core/codemode/tool"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
+import { JobTable } from "@opencode/core/job/sql"
 import { Job as JobSchema } from "@opencode/schema/job"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
@@ -25,6 +29,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionMessage } from "@opencode/core/session/message"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -121,7 +126,13 @@ const world = Effect.gen(function* () {
     )
   }
   const shellSpawns = () => spawns.filter((spawn) => JSON.stringify(spawn).includes(idleCommand))
-  return { daemon, llm: Context.get(llm, TestLLM.Test), project, server, shellSpawns }
+  // The same snapshot store the servers' tools write, built over the shared cache.
+  const snapshots = (scope: Scope.Scope) =>
+    Layer.buildWithScope(
+      AppNodeBuilder.build(LayerNode.group([CodeModeSnapshotFile.node]), [Global.node.replace(global)]),
+      scope,
+    ).pipe(Effect.map((services) => Context.get(services, CodeModeSnapshots.Service)))
+  return { daemon, llm: Context.get(llm, TestLLM.Test), project, server, shellSpawns, snapshots }
 })
 
 const shellCall = (sessions: Session.Interface, sessionID: Session.ID) =>
@@ -142,7 +153,7 @@ const until = (check: () => boolean) =>
 
 // A persistent shell left running by a server that handed its daemon over, and the next server, not yet swept.
 const handedOver = Effect.gen(function* () {
-  const { daemon, project, server } = yield* world
+  const { daemon, llm, project, server } = yield* world
   const first = yield* Scope.make()
   const one = yield* server(first, "subagent_join")
   const session = yield* Context.get(one, Session.Service).create({
@@ -199,11 +210,30 @@ const handedOver = Effect.gen(function* () {
   const two = yield* server(second, "subagent_join")
   const command = daemon.processes.find((item) => item.mode === "pipe" && item.pipe?.metadata.id === shellID)!
   expect(command.lifecycle.status).toBe("running")
-  return { daemon, two, session, shellID, child, command, data, context, shellPhases }
+  return { daemon, llm, two, session, shellID, child, command, data, context, shellPhases }
 })
 
 const running = (jobs: Job.Interface) =>
   Effect.map(jobs.backgroundJobs, (items) => items.filter((item) => item.status === "running").map((item) => item.id))
+
+// A subagent notice is either still in the inbox or promoted into the parent's messages, depending on whether delivery woke it.
+const subagentNotices = (sessions: Session.Interface, sessionID: Session.ID) =>
+  Effect.gen(function* () {
+    const [inbox, messages] = yield* Effect.all([sessions.inbox(sessionID), sessions.context(sessionID)])
+    const notices = [
+      ...inbox.flatMap((item) =>
+        item.type === "synthetic" && item.payload.metadata?.source === "subagent"
+          ? [{ id: item.id, metadata: item.payload.metadata }]
+          : [],
+      ),
+      ...messages.flatMap((message) =>
+        message.type === "synthetic" && message.metadata?.source === "subagent"
+          ? [{ id: message.id, metadata: message.metadata }]
+          : [],
+      ),
+    ]
+    return [...new Map(notices.map((notice) => [notice.id, notice])).values()]
+  })
 
 describe("stored shell jobs after a restart", () => {
   it.live("a cancel before the sweep stops a command that still runs", () =>
@@ -319,6 +349,294 @@ describe("stored shell jobs after a restart", () => {
       expect(notices).toContain(child.id)
       expect((yield* claim)?.time_suspended).toBeNull()
       expect((yield* jobs.pendingBackground).map((item) => item.id)).toEqual([shellID])
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+
+  it.live("a cancel during the sweep stops a resumed subagent and sends one matching notice", () =>
+    Effect.gen(function* () {
+      const { daemon, llm, two, session, child, shellID } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const sessions = Context.get(two, Session.Service)
+      // The child was mid-turn: its claim makes the sweep resume it.
+      yield* Context.get(two, SessionStore.Service).claim(child.id)
+      // Hold the child's resumed turn open, so it is visibly running when the sweep lets the cancel through.
+      yield* llm.serve((request) =>
+        JSON.stringify(request.messages).includes("server restarted while you were working")
+          ? TestLLM.hangAfter()
+          : TestLLM.text("Done", "done"),
+      )
+      const listed = daemon.ops.filter((op) => op === "list").length
+      let release = () => {}
+      daemon.holdList.until = new Promise<void>((resolve) => (release = resolve))
+
+      const sweep = yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions.pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* until(() => daemon.ops.filter((op) => op === "list").length > listed)
+      const cancelStarted = yield* Deferred.make<void>()
+      const cancel = yield* Effect.gen(function* () {
+        yield* Deferred.succeed(cancelStarted, undefined)
+        return yield* jobs.cancel(child.id)
+      }).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(cancelStarted)
+      daemon.holdList.until = undefined
+      release()
+
+      yield* Fiber.join(sweep)
+      expect((yield* Fiber.join(cancel))?.status).toBe("cancelled")
+      while ((yield* subagentNotices(sessions, session.id)).length === 0) yield* Effect.sleep(5)
+      const notices = yield* subagentNotices(sessions, session.id)
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.metadata).toMatchObject({ source: "subagent", childID: child.id, state: "cancelled" })
+      expect((yield* jobs.get(child.id))?.status).not.toBe("running")
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+
+  it.live("a cancel reports and removes each running row for the same subagent child", () =>
+    Effect.gen(function* () {
+      const { two, session, child, shellID } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const sessions = Context.get(two, Session.Service)
+      const db = Context.get(two, Database.Service).db
+      const secondNotificationID = SessionMessage.ID.create()
+      yield* db
+        .insert(JobTable)
+        .values({
+          notification_id: secondNotificationID,
+          id: child.id,
+          session_id: session.id,
+          child_session_id: child.id,
+          kind: "subagent",
+          title: "Look again",
+          status: "running",
+          recovery: {
+            kind: "subagent",
+            parentSessionID: session.id,
+            childSessionID: child.id,
+            agent: "general",
+            description: "Look again",
+          },
+          time_created: 2,
+          time_updated: 2,
+        })
+        .run()
+        .pipe(Effect.orDie)
+
+      expect((yield* jobs.cancel(child.id))?.status).toBe("cancelled")
+      const notices = (yield* sessions.inbox(session.id)).filter(
+        (item) =>
+          item.type === "synthetic" &&
+          item.payload.metadata?.source === "subagent" &&
+          item.payload.metadata?.childID === child.id,
+      )
+      expect(notices).toHaveLength(2)
+      expect((yield* jobs.pendingBackground).filter((item) => item.id === child.id)).toEqual([])
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+
+  it.live("a cancel of a stored Code Mode row discards it and sends its notice now", () =>
+    Effect.gen(function* () {
+      const { two, session, shellID } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const sessions = Context.get(two, Session.Service)
+      const db = Context.get(two, Database.Service).db
+      const runID = "cm_plain_serve_cancel"
+      const notificationID = SessionMessage.ID.create()
+      yield* db
+        .insert(JobTable)
+        .values({
+          notification_id: notificationID,
+          id: runID,
+          session_id: session.id,
+          child_session_id: null,
+          kind: "codemode",
+          title: "Code Mode script",
+          status: "running",
+          recovery: { kind: "codemode", sessionID: session.id, jobID: runID },
+          time_created: 3,
+          time_updated: 3,
+        })
+        .run()
+        .pipe(Effect.orDie)
+
+      expect((yield* jobs.cancel(runID))?.status).toBe("cancelled")
+      const notices = (yield* sessions.inbox(session.id)).filter(
+        (item) =>
+          item.type === "synthetic" &&
+          item.payload.metadata?.source === "codemode" &&
+          item.payload.metadata?.jobID === runID,
+      )
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.payload).toMatchObject({
+        metadata: { source: "codemode", jobID: runID, state: "cancelled" },
+      })
+      expect((yield* jobs.pendingBackground).map((item) => item.id)).not.toContain(runID)
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+
+  it.live("a cancel during the sweep stops a resumed Code Mode script and sends one matching notice", () =>
+    Effect.gen(function* () {
+      const { daemon, llm, project, server, snapshots } = yield* world
+      let turns = 0
+      yield* llm.serve((request) =>
+        request.tools.some((tool) => tool.name === "execute") && turns++ === 0
+          ? TestLLM.toolCall("call-execute", "execute", {
+              code: "return await tools.shell({ command: " + JSON.stringify(idleCommand) + " })",
+            })
+          : TestLLM.text("Done", "done"),
+      )
+      const first = yield* Scope.make()
+      const one = yield* server(first, "full_codemode,subagent_join")
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: Model.ID.make("restart"), providerID: Provider.ID.make("test") }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* sessions.prompt({ sessionID: session.id, text: "run it" })
+      let runID: string | undefined
+      for (let attempt = 0; attempt < 1_000 && runID === undefined; attempt++) {
+        const part = (yield* shellCall(sessions, session.id)).find(
+          (item) => item.name === "execute" && item.state.status === "running",
+        )
+        const data = part?.state.status === "running" ? (part.state.data as { runID?: string } | undefined) : undefined
+        if (typeof data?.runID === "string") runID = data.runID
+        else yield* Effect.sleep(5)
+      }
+      expect(runID).toBeDefined()
+      yield* until(() =>
+        daemon.processes.some(
+          (item) =>
+            item.mode === "pipe" && item.lifecycle.status === "running" && item.pipe?.metadata.command === idleCommand,
+        ),
+      )
+      const command = daemon.processes.find(
+        (item) => item.mode === "pipe" && item.pipe?.metadata.command === idleCommand,
+      )!
+      expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+      const store = yield* snapshots(first)
+      let saved = false
+      for (let attempt = 0; attempt < 1_000 && !saved; attempt++) {
+        saved = yield* CodeModeTool.suspend(runID!).pipe(
+          Effect.provideService(CodeModeSnapshots.Service, store),
+          Effect.catchTag("SuspendError", () => Effect.succeed(false)),
+        )
+        if (!saved) yield* Effect.yieldNow
+      }
+      expect(saved).toBe(true)
+      const db = Context.get(one, Database.Service).db
+      const notificationID = SessionMessage.ID.create()
+      yield* db
+        .insert(JobTable)
+        .values({
+          notification_id: notificationID,
+          id: runID!,
+          session_id: session.id,
+          child_session_id: null,
+          kind: "codemode",
+          title: "Code Mode script",
+          status: "running",
+          recovery: { kind: "codemode", sessionID: session.id, jobID: runID! },
+          time_created: 1,
+          time_updated: 1,
+        })
+        .run()
+        .pipe(Effect.orDie)
+      yield* Scope.close(first, Exit.void)
+
+      const second = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+      const two = yield* server(second, "full_codemode,subagent_join")
+      const jobs = Context.get(two, Job.Service)
+      const restarted = Context.get(two, Session.Service)
+      const listed = daemon.ops.filter((op) => op === "list").length
+      let release = () => {}
+      daemon.holdList.until = new Promise<void>((resolve) => (release = resolve))
+
+      const sweep = yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions.pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* until(() => daemon.ops.filter((op) => op === "list").length > listed)
+      const cancelStarted = yield* Deferred.make<void>()
+      const cancel = yield* Effect.gen(function* () {
+        yield* Deferred.succeed(cancelStarted, undefined)
+        return yield* jobs.cancel(runID!)
+      }).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(cancelStarted)
+      daemon.holdList.until = undefined
+      release()
+
+      yield* Fiber.join(sweep)
+      expect((yield* Fiber.join(cancel))?.status).toBe("cancelled")
+      const codeModeNotices = Effect.gen(function* () {
+        const [inbox, messages] = yield* Effect.all([restarted.inbox(session.id), restarted.context(session.id)])
+        const found = [
+          ...inbox.flatMap((item) =>
+            item.type === "synthetic" &&
+            item.payload.metadata?.source === "codemode" &&
+            item.payload.metadata?.jobID === runID
+              ? [{ id: item.id, metadata: item.payload.metadata }]
+              : [],
+          ),
+          ...messages.flatMap((message) =>
+            message.type === "synthetic" &&
+            message.metadata?.source === "codemode" &&
+            message.metadata?.jobID === runID
+              ? [{ id: message.id, metadata: message.metadata }]
+              : [],
+          ),
+        ]
+        return [...new Map(found.map((notice) => [notice.id, notice])).values()]
+      })
+      let notices: Array<{ id: string; metadata?: Record<string, unknown> }> = []
+      for (let attempt = 0; attempt < 1_000 && notices.length === 0; attempt++) {
+        notices = yield* codeModeNotices
+        if (notices.length === 0) yield* Effect.sleep(5)
+      }
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.metadata).toMatchObject({ source: "codemode", jobID: runID, state: "cancelled" })
+      expect((yield* jobs.get(runID!))?.status).not.toBe("running")
+      yield* until(() => command.lifecycle.status === "exited")
+    }),
+  )
+
+  it.live("a cancel during the sweep returns once the sweep ends", () =>
+    Effect.gen(function* () {
+      const { daemon, llm, two, child, shellID } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      yield* Context.get(two, SessionStore.Service).claim(child.id)
+      yield* llm.serve((request) =>
+        JSON.stringify(request.messages).includes("server restarted while you were working")
+          ? TestLLM.hangAfter()
+          : TestLLM.text("Done", "done"),
+      )
+      const listed = daemon.ops.filter((op) => op === "list").length
+      let release = () => {}
+      daemon.holdList.until = new Promise<void>((resolve) => (release = resolve))
+
+      const sweep = yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions.pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* until(() => daemon.ops.filter((op) => op === "list").length > listed)
+      const cancelStarted = yield* Deferred.make<void>()
+      const cancel = yield* Effect.gen(function* () {
+        yield* Deferred.succeed(cancelStarted, undefined)
+        return yield* jobs.cancel(child.id)
+      }).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(cancelStarted)
+      yield* Effect.yieldNow
+      expect(cancel.pollUnsafe()).toBeUndefined()
+
+      daemon.holdList.until = undefined
+      release()
+      yield* Fiber.join(sweep)
+      expect((yield* Fiber.join(cancel))?.status).toBe("cancelled")
       yield* jobs.cancel(shellID, { quiet: true })
     }),
   )

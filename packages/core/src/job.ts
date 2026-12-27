@@ -123,7 +123,7 @@ type FinishResult = {
   held?: Deferred.Deferred<void>
   scope?: Scope.Closeable
   generation?: Scope.Closeable
-  listed?: JobInfo
+  listed?: JobInfo | ReadonlyArray<JobInfo>
   cancelled?: boolean
 }
 
@@ -361,8 +361,14 @@ export const make = Effect.gen(function* () {
   let storedCancel: Parameters<Interface["onStoredCancel"]>[0] | undefined
 
   // Clients follow listed jobs through this instead of polling the list.
-  const updated = (listed: JobInfo | undefined) =>
-    bus && listed ? bus.publish(Event.Updated, { info: listed }).pipe(Effect.asVoid) : Effect.void
+  const updated = (items: JobInfo | ReadonlyArray<JobInfo> | undefined) =>
+    bus && items
+      ? Effect.forEach(
+          Array.isArray(items) ? (items as ReadonlyArray<JobInfo>) : [items as JobInfo],
+          (info) => bus.publish(Event.Updated, { info }),
+          { discard: true },
+        )
+      : Effect.void
   const listed = (info: Info, recovery: Recovery | undefined) => (recovery ? JobList.item(info, recovery) : undefined)
 
   const consume = (id: string, generation: Scope.Closeable) =>
@@ -716,16 +722,16 @@ export const make = Effect.gen(function* () {
   // A running row with no live job was left by an earlier process. This only settles the record: a command that
   // outlived that process has to be watched again first, which is the `onStoredCancel` handler's work.
   const cancelStored = Effect.fnUntraced(function* (id: string, quiet: boolean, completed_at: number) {
-    const row = yield* db
+    const rows = yield* db
       .update(JobTable)
       .set({ status: "cancelled", time_updated: completed_at })
       .where(and(eq(JobTable.id, id), eq(JobTable.status, "running")))
       .returning()
-      .get()
+      .all()
       .pipe(Effect.orDie)
-    if (!row) return {}
-    if (quiet) yield* deleteBackgroundRow(row.notification_id)
-    const info: Info = {
+    if (rows.length === 0) return {}
+    if (quiet) yield* Effect.forEach(rows, (row) => deleteBackgroundRow(row.notification_id), { discard: true })
+    const infos = rows.map((row): Info => ({
       id,
       type: row.kind,
       title: row.title ?? undefined,
@@ -734,8 +740,15 @@ export const make = Effect.gen(function* () {
       completed_at,
       notificationID: row.notification_id,
       ...(quiet ? { quiet: true as const } : {}),
+    }))
+    return {
+      info: infos[0]!,
+      listed: infos.flatMap((info, index) => {
+        const item = listed(info, rows[index]!.recovery)
+        return item ? [item] : []
+      }),
+      cancelled: true,
     }
-    return { info, listed: listed(info, row.recovery), cancelled: true }
   })
 
   // "caller" saves a cancelled outbox row for its notice, "quiet" leaves no row and no entry because the caller
