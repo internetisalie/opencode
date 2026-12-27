@@ -225,7 +225,7 @@ export const layer = Layer.effect(
             }
             // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
             const settlement = yield* subagentReport.prepare(sessionID, outcome)
-            if (outcome.type === "interrupted") yield* jobs.cancelUnrecovered(sessionID)
+            if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
             const publish: Effect.Effect<unknown> = publishTerminal(bus, sessionID, outcome, settlement.commit)
             // A claimed Job skips its own persistence. If both publications roll back, save
             // the idle summary, claim release and outbox together without the event.

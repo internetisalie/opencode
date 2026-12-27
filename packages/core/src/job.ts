@@ -123,7 +123,7 @@ type FinishResult = {
   held?: Deferred.Deferred<void>
   scope?: Scope.Closeable
   generation?: Scope.Closeable
-  listed?: JobInfo | ReadonlyArray<JobInfo>
+  listed?: JobInfo
   cancelled?: boolean
 }
 
@@ -218,8 +218,8 @@ export interface Interface {
    */
   readonly cancel: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
   /**
-   * `cancel` without the `onStoredCancel` handler, for use by the handler and the restart sweep. A stored running job
-   * with no entry is settled as cancelled and published.
+   * `cancel` without the `onStoredCancel` handler, for use by the handler and the restart sweep. An ID with no entry
+   * in this process returns undefined and changes no row.
    */
   readonly cancelUnrecovered: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
   /** Registers what `cancel` runs instead for a job with no entry in this process. */
@@ -361,14 +361,8 @@ export const make = Effect.gen(function* () {
   let storedCancel: Parameters<Interface["onStoredCancel"]>[0] | undefined
 
   // Clients follow listed jobs through this instead of polling the list.
-  const updated = (items: JobInfo | ReadonlyArray<JobInfo> | undefined) =>
-    bus && items
-      ? Effect.forEach(
-          Array.isArray(items) ? (items as ReadonlyArray<JobInfo>) : [items as JobInfo],
-          (info) => bus.publish(Event.Updated, { info }),
-          { discard: true },
-        )
-      : Effect.void
+  const updated = (listed: JobInfo | undefined) =>
+    bus && listed ? bus.publish(Event.Updated, { info: listed }).pipe(Effect.asVoid) : Effect.void
   const listed = (info: Info, recovery: Recovery | undefined) => (recovery ? JobList.item(info, recovery) : undefined)
 
   const consume = (id: string, generation: Scope.Closeable) =>
@@ -719,38 +713,6 @@ export const make = Effect.gen(function* () {
     return result.map((item) => item.info)
   })
 
-  // A running row with no live job was left by an earlier process. This only settles the record: a command that
-  // outlived that process has to be watched again first, which is the `onStoredCancel` handler's work.
-  const cancelStored = Effect.fnUntraced(function* (id: string, quiet: boolean, completed_at: number) {
-    const rows = yield* db
-      .update(JobTable)
-      .set({ status: "cancelled", time_updated: completed_at })
-      .where(and(eq(JobTable.id, id), eq(JobTable.status, "running")))
-      .returning()
-      .all()
-      .pipe(Effect.orDie)
-    if (rows.length === 0) return {}
-    if (quiet) yield* Effect.forEach(rows, (row) => deleteBackgroundRow(row.notification_id), { discard: true })
-    const infos = rows.map((row): Info => ({
-      id,
-      type: row.kind,
-      title: row.title ?? undefined,
-      status: "cancelled",
-      started_at: row.time_created,
-      completed_at,
-      notificationID: row.notification_id,
-      ...(quiet ? { quiet: true as const } : {}),
-    }))
-    return {
-      info: infos[0]!,
-      listed: infos.flatMap((info, index) => {
-        const item = listed(info, rows[index]!.recovery)
-        return item ? [item] : []
-      }),
-      cancelled: true,
-    }
-  })
-
   // "caller" saves a cancelled outbox row for its notice, "quiet" leaves no row and no entry because the caller
   // reports the cancel itself, and "teardown" (cancelSession) only stops the work.
   // Uninterruptible: once the entry says cancelled, the rest must run, or waiters hang and the work keeps going.
@@ -761,7 +723,7 @@ export const make = Effect.gen(function* () {
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
-        if (!job) return [yield* cancelStored(id, quiet, completed_at), jobs]
+        if (!job) return [{}, jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job), generation: job.scope }, jobs]
         // Settling work is already reporting its outcome, so a quiet cancel can't keep it from notifying.
         if (quiet && job.settling) return [{ info: snapshot(job) }, jobs]
@@ -798,7 +760,7 @@ export const make = Effect.gen(function* () {
     // A failing hook must not keep the job from settling.
     if (result.cancel) yield* Effect.ignoreCause(result.cancel)
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
-    yield* updated(result.listed)
+    if (result.done) yield* updated(result.listed)
     if (result.scope) yield* Scope.close(result.scope, Exit.void)
     if (result.generation) yield* consume(id, result.generation)
     // Resolve acknowledgement only after closing the scope so active work is interrupted, not completed.
