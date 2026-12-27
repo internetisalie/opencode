@@ -543,7 +543,7 @@ export const Plugin = {
       // The stop escalates to SIGKILL on its own; the session does not wait for that to settle the call.
       const result = yield* shell.result(info, { wait: INTERRUPT_WAIT })
       // The stopped job settles from the same exit; this only releases it.
-      yield* jobs.cancel(jobID)
+      yield* jobs.cancelUnrecovered(jobID)
       const stopped = ShellResult.interrupted(result)
       return yield* new ToolFailure({
         message: stopped.message,
@@ -895,9 +895,9 @@ export const Plugin = {
         // The call is over without reading a result, so nothing needs the shell kept.
         yield* shell.release(data.shellID).pipe(Effect.ignore)
         if (data.automation) return yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
-        // The job is the shell's ID. Without it here, as after a resume in another process, stop the shell itself.
-        const job = yield* jobs.cancel(data.shellID).pipe(Effect.orElseSucceed(() => undefined))
-        if (job === undefined) yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
+        // The job is the shell's ID. Without one live here, as after a resume in another process, stop the shell itself.
+        yield* jobs.cancelUnrecovered(data.shellID).pipe(Effect.ignore)
+        if ((yield* jobs.get(data.shellID)) === undefined) yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
       })
 
     // The JSON a durable call saves; a resumed one is checked before it is trusted.

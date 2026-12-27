@@ -1,9 +1,10 @@
 export * as SessionRestart from "./restart.js"
 
-import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
+import { Cause, Clock, Context, Effect, Exit, Layer, Option, Schema, Semaphore } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { Event } from "@opencode/schema/job"
 import { ID } from "@opencode/schema/shell"
 import { ShellPersistent } from "@opencode/schema/shell-persistent"
 import { Agent } from "../../agent.js"
@@ -94,6 +95,11 @@ export interface Interface {
    * the resume path leaves the same orphaned claim for the next boot.
    */
   readonly resumeSuspendedSessions: Effect.Effect<void>
+  /**
+   * The shell part of the sweep, for a server that owns its database but resumes no Sessions: watches the commands
+   * that are still known again and reports the others as lost.
+   */
+  readonly recoverShellJobs: Effect.Effect<void>
 }
 
 /**
@@ -105,13 +111,11 @@ export interface Interface {
  * Recovery is at-least-once: local coordination prevents concurrent drains,
  * not repeated external side effects after a crash.
  *
- * The sweep assumes every orphaned claim's owner is dead. The managed-server
- * protocol guarantees this: a successor is only spawned after the previous
- * process is confirmed dead (client service `kill`/`evict` poll the PID), the
- * registration lock admits one managed server at a time, and unregistered
- * servers sharing the database never sweep. The service is inert until called
- * — the managed server invokes it at boot; embedders may call it from their
- * own start-up.
+ * The sweep assumes every orphaned claim's owner is dead: a server claims its
+ * database before it listens, so no second one runs beside it. The service
+ * sweeps nothing until called — the managed server runs the whole sweep at boot,
+ * an unmanaged one only its shell jobs, and embedders may call it from their own
+ * start-up. Building it also has `Job.cancel` recover a stored shell job first.
  */
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRestart") {}
 
@@ -859,6 +863,34 @@ export const layer = (options?: Options) =>
         )
       })
 
+      // Settles a stored running shell row that no live job will own: one cancelled notice (unless quiet), its outbox
+      // row removed, and the cancelled listing published. Returns the cancelled Info for callers when the row was listed.
+      const settleLostShell = Effect.fnUntraced(function* (
+        background: Job.Background,
+        recovery: Extract<Job.Recovery, { kind: "shell" }>,
+        quiet: boolean | undefined,
+      ): Effect.fn.Return<Job.Info | undefined> {
+        const listed = (yield* jobs.backgroundJobs).find((item) => item.id === background.id)
+        if (!listed) return undefined
+        if (!quiet) {
+          if (!(yield* recoverToolJob(background, recovery))) return undefined
+        } else yield* jobs.completeBackground(background.notificationID)
+        const completed_at = yield* Clock.currentTimeMillis
+        yield* bus.publish(Event.Updated, {
+          info: { ...listed, status: "cancelled", time: { ...listed.time, completed: completed_at } },
+        })
+        return {
+          id: background.id,
+          type: "shell",
+          title: listed.title ?? recovery.command,
+          status: "cancelled",
+          started_at: listed.time.started,
+          completed_at,
+          notificationID: background.notificationID,
+          ...(quiet ? { quiet: true as const } : {}),
+        }
+      })
+
       // A shell job the previous server left running is watched again if its command is still known (running or
       // finished during the restart); otherwise it is reported as lost.
       const recoverShellJob = Effect.fnUntraced(function* (
@@ -866,13 +898,21 @@ export const layer = (options?: Options) =>
         recovery: Extract<Job.Recovery, { kind: "shell" }>,
         notices: Notices,
         reattached: Set<string>,
+        /** A quiet cancel reports a lost command itself. */
+        quiet?: boolean,
       ) {
         const shell = background.status === "running" ? yield* shellOf(recovery.sessionID) : undefined
         const info =
           shell && Schema.is(ID)(recovery.shellID)
             ? yield* shell.get(recovery.shellID).pipe(Effect.option)
             : Option.none()
-        if (!shell || Option.isNone(info)) return yield* recoverToolJob(background, recovery)
+        if (!shell || Option.isNone(info)) {
+          if (background.status !== "running") {
+            if (!quiet) yield* recoverToolJob(background, recovery)
+            return undefined
+          }
+          return yield* settleLostShell(background, recovery, quiet)
+        }
         reattached.add(info.value.id)
         yield* ShellTool.reattach({
           shell,
@@ -882,7 +922,17 @@ export const layer = (options?: Options) =>
           info: info.value,
           notificationID: background.notificationID,
         })
+        if ((yield* jobs.get(background.id)) !== undefined) return undefined
+        // `reattach` skips a shell ID it already recorded for this registry. Leave a running command to that watcher or
+        // the next start; only a shell that no longer runs is settled as lost here.
+        const current = yield* shell.get(info.value.id).pipe(Effect.option)
+        if (Option.isSome(current) && current.value.status === "running") return undefined
+        return yield* settleLostShell(background, recovery, quiet)
       })
+
+      // A sweep holds this from before it reads the stored rows until every job it recovered is registered here or
+      // settled, so a cancel cannot settle a row the sweep still holds.
+      const storedJobs = Semaphore.makeUnsafe(1)
 
       // A server that stopped (shut down or killed) during a foreground shell call leaves the call unsettled, its
       // command still running in the daemon. Settle the call as moved to the background and watch the command.
@@ -1079,8 +1129,53 @@ export const layer = (options?: Options) =>
         readonly recovery: Extract<Job.Recovery, { kind: "subagent" }>
       }
 
+      // `Job.cancel` for a job with no entry here. Only a stored running shell row needs recovery, so a cancel of any
+      // other ID returns at once without the lock; a shell command that outlived its server is watched again and then
+      // cancelled, while a job nothing runs gives its notice now.
+      yield* jobs.onStoredCancel((id, options) =>
+        Effect.gen(function* () {
+          const hasShellRow = (yield* jobs.pendingBackground).some(
+            (item) => item.id === id && item.status === "running" && item.recovery.kind === "shell",
+          )
+          if (!hasShellRow) return yield* jobs.cancelUnrecovered(id, options)
+          return yield* Effect.gen(function* () {
+            if ((yield* jobs.get(id)) !== undefined) return yield* jobs.cancelUnrecovered(id, options)
+            const background = (yield* jobs.pendingBackground).find(
+              (item) => item.id === id && item.status === "running" && item.recovery.kind === "shell",
+            )
+            if (background?.recovery.kind !== "shell") return yield* jobs.cancelUnrecovered(id, options)
+            const lost = yield* recoverShellJob(background, background.recovery, sessions, new Set(), options?.quiet)
+            if (lost) return lost
+            return yield* jobs.cancelUnrecovered(id, options)
+          }).pipe(storedJobs.withPermit)
+        }),
+      )
+
       return Service.of({
+        recoverShellJobs: Effect.gen(function* () {
+          yield* Effect.forEach(
+            yield* jobs.pendingBackground,
+            Effect.fnUntraced(
+              function* (background) {
+                if (background.recovery.kind !== "shell") return
+                if ((yield* jobs.get(background.id)) !== undefined) return
+                yield* recoverShellJob(background, background.recovery, sessions, new Set())
+              },
+              // One bad row must not leave the others running for ever.
+              (effect, background) =>
+                effect.pipe(
+                  Effect.catchCause((cause) =>
+                    Cause.hasInterruptsOnly(cause)
+                      ? Effect.failCause(cause)
+                      : Effect.logWarning("failed to recover a shell job", { jobID: background.id, cause }),
+                  ),
+                ),
+            ),
+            { discard: true },
+          )
+        }).pipe(storedJobs.withPermit),
         resumeSuspendedSessions: Effect.gen(function* () {
+          yield* Effect.gen(function* () {
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground
           // Dead Code Mode workers (closed or orphaned unclosed workers with no surviving script) and their
@@ -1377,7 +1472,11 @@ export const layer = (options?: Options) =>
               const recovery = background.recovery
               if (recovery.kind === "subagent" || recovery.kind === "codemode") return
               if (!(yield* recoverable(background))) return
-              if (recovery.kind === "shell") return yield* recoverShellJob(background, recovery, notices, reattached)
+              if (recovery.kind === "shell") {
+                if ((yield* jobs.get(background.id)) === undefined)
+                  yield* recoverShellJob(background, recovery, notices, reattached)
+                return
+              }
               if (recovery.kind === "video") return yield* recoverVideoJob(background, recovery, notices)
               yield* recoverToolJob(background, recovery)
             }),
@@ -1539,6 +1638,7 @@ export const layer = (options?: Options) =>
             }),
             { discard: true },
           )
+          }).pipe(storedJobs.withPermit)
         }).pipe(Effect.scoped),
       })
     }),

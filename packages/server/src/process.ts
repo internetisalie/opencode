@@ -211,9 +211,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
-    if (lifecycle) {
-      yield* installRestartContinuity(context).pipe(Effect.provideService(Scope.Scope, applicationScope))
-    }
+    yield* installRestartContinuity(context, lifecycle !== undefined).pipe(
+      Effect.provideService(Scope.Scope, applicationScope),
+    )
     // Automations run from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
     yield* Effect.forkIn(Context.get(context, Automation.Service).run, applicationScope)
     // Likewise the one-time session search build, once a location has sqlite_fts on.
@@ -382,9 +382,15 @@ function unavailable(status: Status.State) {
  * The managed server owns restart continuity: at boot it resumes Sessions whose execution claim was
  * never released. Claims are written when execution starts (see SessionExecution), so recovery covers
  * graceful restarts and unclean deaths alike — no shutdown hook participates.
+ *
+ * An unmanaged server resumes no Sessions, but still settles the shell jobs whose commands died with the last one.
  */
-const installRestartContinuity = Effect.fnUntraced(function* (context: Context.Context<SessionRestart.Service>) {
-  yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions.pipe(
+const installRestartContinuity = Effect.fnUntraced(function* (
+  context: Context.Context<SessionRestart.Service>,
+  managed: boolean,
+) {
+  const restart = Context.get(context, SessionRestart.Service)
+  yield* (managed ? restart.resumeSuspendedSessions : restart.recoverShellJobs).pipe(
     Effect.provideContext(context),
     withoutParentSpan,
     Effect.forkScoped,

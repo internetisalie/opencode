@@ -2,16 +2,19 @@
 // handoff and is torn down mid-call, server 2 recovers the command from the same process daemon and resumes the session.
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Context, Effect, Exit, Fiber, Layer, Scope } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
+import { JobTable } from "@opencode/core/job/sql"
+import { Job as JobSchema } from "@opencode/schema/job"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -22,6 +25,8 @@ import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SessionStore } from "@opencode/core/session/store"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Shell } from "@opencode/core/shell"
@@ -88,10 +93,13 @@ const world = Effect.gen(function* () {
   const server = (scope: Scope.Scope, flags?: string) => {
     const app = AppNodeBuilder.build(
       LayerNode.group([
+        Bus.node,
+        Database.node,
         Job.node,
         PersistentPty.node,
         Shell.daemonNode,
         Session.node,
+        SessionStore.node,
         LocationServiceMap.node,
         SessionRestart.node,
       ]),
@@ -131,6 +139,336 @@ const until = (check: () => boolean) =>
   Effect.gen(function* () {
     while (!check()) yield* Effect.sleep(5)
   })
+
+// A persistent shell left running by a server that handed its daemon over, and the next server, not yet swept.
+const handedOver = Effect.gen(function* () {
+  const { daemon, llm, project, server } = yield* world
+  const first = yield* Scope.make()
+  const one = yield* server(first, "subagent_join")
+  const session = yield* Context.get(one, Session.Service).create({
+    location: { directory: AbsolutePath.make(project) },
+    agent: Agent.ID.make("build"),
+    model: Model.Ref.make({ id: Model.ID.make("restart"), providerID: Provider.ID.make("test") }),
+  })
+  const shellPhases = (app: typeof one) =>
+    Effect.gen(function* () {
+      const services = Context.get(app, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      const tools = yield* Tool.Service.use((tools) => tools.list()).pipe(Effect.provide(services))
+      return durablePhases(tools.find((tool) => tool.id === "shell")!.execute)!
+    })
+  const context: Tool.Context = {
+    sessionID: session.id,
+    agent: toolIdentity.agent,
+    messageID: toolIdentity.messageID,
+    id: CallID.make("call-handed-over"),
+    progress: () => Effect.void,
+    tool: noToolCalls,
+  }
+  const data = yield* (yield* shellPhases(one)).start({ command: idleCommand, persistent: true }, context)
+  const shellID = String((data as { shellID: string }).shellID)
+  // Jobs only the database will hold for the next server: a command that is gone, and a subagent.
+  const child = yield* Context.get(one, Session.Service).create({
+    parentID: session.id,
+  })
+  yield* Context.get(one, Job.Service).start({
+    id: "sh_gone",
+    type: "shell",
+    recovery: { kind: "shell", sessionID: session.id, shellID: "sh_gone", command: "sleep 60" },
+    run: Effect.never,
+    background: true,
+  })
+  yield* Context.get(one, Job.Service).start({
+    id: child.id,
+    type: "subagent",
+    recovery: {
+      kind: "subagent",
+      parentSessionID: session.id,
+      childSessionID: child.id,
+      agent: "general",
+      description: "Look around",
+    },
+    run: Effect.never,
+    background: true,
+  })
+  expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+  yield* Scope.close(first, Exit.void)
+
+  const second = yield* Scope.make()
+  yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+  const two = yield* server(second, "subagent_join")
+  const command = daemon.processes.find((item) => item.mode === "pipe" && item.pipe?.metadata.id === shellID)!
+  expect(command.lifecycle.status).toBe("running")
+  return { daemon, llm, two, session, shellID, child, command, data, context, shellPhases }
+})
+
+const running = (jobs: Job.Interface) =>
+  Effect.map(jobs.backgroundJobs, (items) => items.filter((item) => item.status === "running").map((item) => item.id))
+
+// A shell notice is either still in the inbox or promoted into the session's messages after delivery woke it.
+const shellNotices = (sessions: Session.Interface, sessionID: Session.ID, jobID: string) =>
+  Effect.gen(function* () {
+    const [inbox, messages] = yield* Effect.all([sessions.inbox(sessionID), sessions.context(sessionID)])
+    const notices = [
+      ...inbox.flatMap((item) =>
+        item.type === "synthetic" &&
+        item.payload.metadata?.source === "shell" &&
+        item.payload.metadata?.jobID === jobID
+          ? [{ id: item.id, metadata: item.payload.metadata }]
+          : [],
+      ),
+      ...messages.flatMap((message) =>
+        message.type === "synthetic" &&
+        message.metadata?.source === "shell" &&
+        message.metadata?.jobID === jobID
+          ? [{ id: message.id, metadata: message.metadata }]
+          : [],
+      ),
+    ]
+    return [...new Map(notices.map((notice) => [notice.id, notice])).values()]
+  })
+
+describe("stored shell jobs after a restart", () => {
+  it.live("a cancel before the sweep stops a command that still runs", () =>
+    Effect.gen(function* () {
+      const { two, shellID, command } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+
+      expect((yield* jobs.cancel(shellID))?.status).toBe("cancelled")
+      yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+      yield* jobs.cancel(shellID)
+
+      yield* until(() => command.lifecycle.status === "exited")
+      expect(yield* running(jobs)).not.toContain(shellID)
+    }),
+  )
+
+  // The managed server runs the whole sweep and an unmanaged one only its shell jobs.
+  for (const name of ["resumeSuspendedSessions", "recoverShellJobs"] as const)
+  it.live(`a cancel while ${name} waits for the location stops the command and stays cancelled`, () =>
+    Effect.gen(function* () {
+      const { daemon, two, shellID, command } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const listed = daemon.ops.filter((op) => op === "list").length
+      let release = () => {}
+      daemon.holdList.until = new Promise<void>((resolve) => (release = resolve))
+
+      const sweep = yield* Context.get(two, SessionRestart.Service)[name].pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* until(() => daemon.ops.filter((op) => op === "list").length > listed)
+      const cancel = yield* jobs.cancel(shellID).pipe(Effect.forkChild({ startImmediately: true }))
+      daemon.holdList.until = undefined
+      release()
+
+      expect((yield* Fiber.join(cancel))?.status).toBe("cancelled")
+      yield* Fiber.join(sweep)
+      yield* until(() => command.lifecycle.status === "exited")
+      expect(yield* running(jobs)).not.toContain(shellID)
+    }),
+  )
+
+  it.live("a shell call's cancel stops a command taken over from the last server", () =>
+    Effect.gen(function* () {
+      const { two, session, shellID, command, data, context, shellPhases } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const sessions = Context.get(two, Session.Service)
+
+      yield* (yield* shellPhases(two)).cancel!(data, context)
+
+      yield* until(() => command.lifecycle.status === "exited")
+      // The cancel phase stops the shell itself; the stored row stays running for the sweep to settle with one notice.
+      expect((yield* jobs.backgroundJobs).find((item) => item.id === shellID)).toMatchObject({ status: "running" })
+      expect(yield* shellNotices(sessions, session.id, shellID)).toEqual([])
+
+      yield* Context.get(two, SessionRestart.Service).recoverShellJobs
+      let notices = yield* shellNotices(sessions, session.id, shellID)
+      for (let attempt = 0; attempt < 1_000 && notices.length === 0; attempt++) {
+        notices = yield* shellNotices(sessions, session.id, shellID)
+        if (notices.length === 0) yield* Effect.sleep(5)
+      }
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.metadata).toMatchObject({ source: "shell", jobID: shellID })
+      expect((yield* jobs.backgroundJobs).find((item) => item.id === shellID)).toBeUndefined()
+    }),
+  )
+
+  it.live("recovering shell jobs keeps a command that still runs, and publishes one that is gone", () =>
+    Effect.gen(function* () {
+      const { daemon, two, shellID } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const seen: Array<JobSchema.Info> = []
+      yield* Context.get(two, Bus.Service)
+        .subscribe(JobSchema.Event.Updated)
+        .pipe(
+          Stream.runForEach((event) => Effect.sync(() => void seen.push(event.data.info))),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+
+      yield* Context.get(two, SessionRestart.Service).recoverShellJobs
+
+      expect(yield* running(jobs)).toContain(shellID)
+      expect((yield* jobs.get(shellID))?.status).toBe("running")
+      expect(yield* running(jobs)).not.toContain("sh_gone")
+      yield* until(() => seen.some((info) => info.id === "sh_gone"))
+      expect(seen).toContainEqual(expect.objectContaining({ id: "sh_gone", status: "cancelled" }))
+      expect(daemon.ops).not.toContain("signal")
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+
+  it.live("recovering shell jobs leaves a job this server is running alone", () =>
+    Effect.gen(function* () {
+      const { two, session } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      yield* jobs.start({
+        id: "sh_mine",
+        type: "shell",
+        recovery: { kind: "shell", sessionID: session.id, shellID: "sh_mine", command: "sleep 60" },
+        run: Effect.never,
+        background: true,
+      })
+
+      yield* Context.get(two, SessionRestart.Service).recoverShellJobs
+
+      expect((yield* jobs.get("sh_mine"))?.status).toBe("running")
+    }),
+  )
+
+  it.live("a cancel of a stored shell job that nothing runs gives its notice at once", () =>
+    Effect.gen(function* () {
+      const { two, session, shellID } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const sessions = Context.get(two, Session.Service)
+
+      expect((yield* jobs.cancel("sh_gone"))?.status).toBe("cancelled")
+
+      const notices = JSON.stringify(yield* sessions.inbox(session.id))
+      expect(notices).toContain("sh_gone")
+      expect((yield* jobs.pendingBackground).map((item) => item.id)).not.toContain("sh_gone")
+      expect((yield* jobs.pendingBackground).map((item) => item.id)).toContain(shellID)
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+
+  it.live("a cancel of a stored shell job during the sweep waits, then gives one correct notice", () =>
+    Effect.gen(function* () {
+      const { daemon, two, session, shellID, command } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const sessions = Context.get(two, Session.Service)
+      const listed = daemon.ops.filter((op) => op === "list").length
+      let release = () => {}
+      daemon.holdList.until = new Promise<void>((resolve) => (release = resolve))
+      yield* Effect.gen(function* () {
+        const sweep = yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions.pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* until(() => daemon.ops.filter((op) => op === "list").length > listed)
+        const cancelStarted = yield* Deferred.make<void>()
+        const cancel = yield* Effect.gen(function* () {
+          yield* Deferred.succeed(cancelStarted, undefined)
+          return yield* jobs.cancel(shellID)
+        }).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(cancelStarted)
+        yield* Effect.yieldNow
+        expect(cancel.pollUnsafe()).toBeUndefined()
+
+        daemon.holdList.until = undefined
+        release()
+        yield* Fiber.join(sweep)
+        expect((yield* Fiber.join(cancel))?.status).toBe("cancelled")
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            daemon.holdList.until = undefined
+            release()
+          }),
+        ),
+      )
+      yield* until(() => command.lifecycle.status === "exited")
+      let notices = yield* shellNotices(sessions, session.id, shellID)
+      for (let attempt = 0; attempt < 1_000 && notices.length === 0; attempt++) {
+        notices = yield* shellNotices(sessions, session.id, shellID)
+        if (notices.length === 0) yield* Effect.sleep(5)
+      }
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.metadata).toMatchObject({ source: "shell", jobID: shellID, state: "cancelled" })
+      expect((yield* jobs.get(shellID))?.status).not.toBe("running")
+    }),
+  )
+
+  it.live("a cancel waits for recoverShellJobs and then its shell row gets one notice", () =>
+    Effect.gen(function* () {
+      const { daemon, two, shellID } = yield* handedOver
+      const jobs = Context.get(two, Job.Service)
+      const sessions = Context.get(two, Session.Service)
+      const other = yield* sessions.create({
+        location: { directory: AbsolutePath.make((yield* tmpdirScoped()).path) },
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: Model.ID.make("restart"), providerID: Provider.ID.make("test") }),
+      })
+      const services = Context.get(two, LocationServiceMap.Service).get(other.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      const db = Context.get(two, Database.Service).db
+      const rowID = "sh_cancel_other"
+      yield* db
+        .insert(JobTable)
+        .values({
+          notification_id: SessionMessage.ID.create(),
+          id: rowID,
+          session_id: other.id,
+          child_session_id: null,
+          kind: "shell",
+          title: idleCommand,
+          status: "running",
+          recovery: { kind: "shell", sessionID: other.id, shellID: "sh_missing_other", command: idleCommand },
+          time_created: 9_000_000_000_000,
+          time_updated: 9_000_000_000_000,
+        })
+        .run()
+        .pipe(Effect.orDie)
+
+      const listed = daemon.ops.filter((op) => op === "list").length
+      let release = () => {}
+      daemon.holdList.until = new Promise<void>((resolve) => (release = resolve))
+      yield* Effect.gen(function* () {
+        const sweep = yield* Context.get(two, SessionRestart.Service).recoverShellJobs.pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* until(() => daemon.ops.filter((op) => op === "list").length > listed)
+        const cancelStarted = yield* Deferred.make<void>()
+        const cancel = yield* Effect.gen(function* () {
+          yield* Deferred.succeed(cancelStarted, undefined)
+          return yield* jobs.cancel(rowID)
+        }).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(cancelStarted)
+        for (let attempt = 0; attempt < 100 && cancel.pollUnsafe() === undefined; attempt++) yield* Effect.yieldNow
+        expect(cancel.pollUnsafe()).toBeUndefined()
+
+        daemon.holdList.until = undefined
+        release()
+        yield* Fiber.join(sweep)
+        yield* Fiber.join(cancel)
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            daemon.holdList.until = undefined
+            release()
+          }),
+        ),
+      )
+      let notices = yield* shellNotices(sessions, other.id, rowID)
+      for (let attempt = 0; attempt < 1_000 && notices.length === 0; attempt++) {
+        notices = yield* shellNotices(sessions, other.id, rowID)
+        if (notices.length === 0) yield* Effect.sleep(5)
+      }
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.metadata).toMatchObject({ source: "shell", jobID: rowID, state: "cancelled" })
+      expect((yield* jobs.pendingBackground).map((item) => item.id)).not.toContain(rowID)
+      yield* jobs.cancel(shellID, { quiet: true })
+    }),
+  )
+})
 
 describe("shell commands across a graceful restart", () => {
   for (const finished of [false, true])
