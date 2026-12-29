@@ -3,7 +3,7 @@ dispatch:
 
 profile:
   project: { name: loom, repository: loom/loom, subPath: "" }
-  seats: [implementer, implementer-strong, reader, reviewer]
+  seats: [implementer, implementer-strong, planner, reader, reviewer]
   repository:
     description: >-
       internetisalie's fork of opencode, the agent server, rebased onto each upstream release
@@ -26,4 +26,5 @@ profile:
     opencode:
       implementer:        { model: openai/gpt-6.2-sol, mode: subagent, reasoningEffort: high }
       implementer-strong: { model: openai/gpt-6.2-sol, mode: subagent, reasoningEffort: xhigh }
+      planner:            { model: openai/gpt-6.2-sol, mode: subagent, reasoningEffort: high }
       reviewer:           { model: openai/gpt-6.2-sol, mode: subagent }
